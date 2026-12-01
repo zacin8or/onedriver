@@ -24,6 +24,7 @@ CALL_TIMEOUT_MS = 3000
 MENU_TIMEOUT_MS = 300  # menus are built synchronously; keep this short
 MAX_MENU_FILES = 50
 MAX_URI_CACHE = 50000
+FOLDER_ICON = "folder-onedriver"
 
 
 class _Pending:
@@ -77,9 +78,32 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
                     if alias not in mounts:
                         mounts.append(alias)
             self.mounts = mounts
+            self._ensure_folder_icon(mount)
             self._invalidate_all()
 
         self._call("GetMountpoint", None, done)
+
+    @staticmethod
+    def _ensure_folder_icon(mount):
+        # Give the mount folder the cloud folder icon unless the user already
+        # picked a custom icon. Stored in GVfs metadata, not on the mount.
+        f = Gio.File.new_for_path(mount)
+
+        def got(f, res):
+            try:
+                info = f.query_info_finish(res)
+            except GLib.Error:
+                return
+            if info.get_attribute_string("metadata::custom-icon-name") or \
+                    info.get_attribute_string("metadata::custom-icon"):
+                return
+            info = Gio.FileInfo()
+            info.set_attribute_string("metadata::custom-icon-name", FOLDER_ICON)
+            f.set_attributes_async(info, Gio.FileQueryInfoFlags.NONE,
+                                   GLib.PRIORITY_LOW, None, lambda f, r: None)
+
+        f.query_info_async("metadata::custom-icon-name,metadata::custom-icon",
+                           Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, None, got)
 
     def _on_name_vanished(self, conn, name):
         had = bool(self.mounts)
