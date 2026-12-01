@@ -4,6 +4,8 @@
 
 # onedriver
 
+> **This fork** adds GNOME desktop integration (sync status badges, "Always keep on this device" / "Free up space", a top-bar sync indicator) and fixes two performance problems that made Files crawl on the mount. See [desktop/README.md](desktop/README.md).
+
 **onedriver is a native Linux filesystem for Microsoft OneDrive.**
 
 onedriver is a network filesystem that gives your computer direct access to your

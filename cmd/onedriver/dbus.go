@@ -60,6 +60,27 @@ func (s *syncService) GetStatus(paths []string) ([]string, *dbus.Error) {
 	return out, nil
 }
 
+// GetChildrenStatus returns (names, statuses) for every cached child of a
+// folder. Empty if the folder was never listed. Lets file managers fill a
+// whole directory in one round trip.
+func (s *syncService) GetChildrenStatus(dir string) ([]string, []string, *dbus.Error) {
+	r, ok := s.rel(dir)
+	if !ok {
+		return nil, nil, nil
+	}
+	m, ok := s.fs.ChildrenStatus(r)
+	if !ok {
+		return []string{}, []string{}, nil
+	}
+	names := make([]string, 0, len(m))
+	statuses := make([]string, 0, len(m))
+	for n, st := range m {
+		names = append(names, n)
+		statuses = append(statuses, string(st))
+	}
+	return names, statuses, nil
+}
+
 // GetItemInfo returns status plus whether the item is pinned directly or via
 // a parent folder.
 func (s *syncService) GetItemInfo(path string) (string, bool, bool, *dbus.Error) {

@@ -357,6 +357,29 @@ func (f *Filesystem) StatusPath(path string) SyncStatus {
 	return f.Status(inode)
 }
 
+// ChildrenStatus returns the status of every cached child of a folder, keyed
+// by name. ok is false if the folder isn't cached or was never listed.
+func (f *Filesystem) ChildrenStatus(path string) (map[string]SyncStatus, bool) {
+	dir := f.GetCachedPath(path)
+	if dir == nil || !dir.IsDir() {
+		return nil, false
+	}
+	dir.RLock()
+	if dir.children == nil {
+		dir.RUnlock()
+		return nil, false
+	}
+	children := append([]string(nil), dir.children...)
+	dir.RUnlock()
+	out := make(map[string]SyncStatus, len(children))
+	for _, id := range children {
+		if child := f.GetID(id); child != nil {
+			out[child.Name()] = f.Status(child)
+		}
+	}
+	return out, true
+}
+
 // IsPinnedPath reports whether a path is itself pinned (not via an ancestor)
 // and whether it is pinned via any ancestor.
 func (f *Filesystem) IsPinnedPath(path string) (direct bool, inherited bool) {

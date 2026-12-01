@@ -28,6 +28,10 @@ CALL_TIMEOUT_MS = 3000
 MENU_TIMEOUT_MS = 300  # menus are built synchronously; keep this short
 MAX_MENU_FILES = 50
 MAX_URI_CACHE = 50000
+# First time a folder is shown, fetch all its children's statuses in one
+# blocking call so the first paint already has emblems. Typically 5-10 ms;
+# on timeout we fall back to background fetching.
+DIR_PREFETCH_TIMEOUT_MS = 150
 FOLDER_ICON = "folder-onedriver"
 SIDEBAR_ICON = "folder-onedriver-symbolic"
 SIDEBAR_CHECK_MS = 1000
@@ -36,30 +40,27 @@ _SKIP_TYPES = ("NautilusFilesView", "NautilusGridView", "NautilusListView",
                "GtkGridView", "GtkListView", "GtkColumnView")
 
 
-class _Pending:
-    __slots__ = ("handle", "closure", "file", "path", "cancelled")
-
-    def __init__(self, handle, closure, file, path):
-        self.handle = handle
-        self.closure = closure
-        self.file = file
-        self.path = path
-        self.cancelled = False
-
-
 class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
     def __init__(self):
         super().__init__()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.mounts = []  # mountpoint spellings, e.g. /var/home/u/OneDrive + /home/u/OneDrive
-        self.queue = []
-        self.inflight = {}  # handle -> _Pending
-        self.flush_scheduled = False
-        self.uris = {}  # real path -> uri Nautilus used, for invalidation
+        # Status cache. Files asks for extension info one file at a time and
+        # waits on each answer, and the async (IN_PROGRESS) handoff is
+        # unreliable through nautilus-python, so update_file_info answers
+        # synchronously from this cache and fetches misses in the background,
+        # then invalidates the file so Files asks again.
+        self.status = {}  # canonical path -> status ("" = unknown)
+        self.wanted = set()  # paths to fetch in the next batch
+        self.fetch_scheduled = False
+        self.prefetched = set()  # folders whose children were bulk-fetched
+        self.uris = {}  # canonical path -> uri Nautilus used, for invalidation
         self.bookmark_uris = set()  # file:// URIs of the mount, any spelling
         self.sidebars = {}  # id(window) -> (window, sidebar widget)
         self.sidebar_icon = Gio.ThemedIcon.new(SIDEBAR_ICON)
         self.sidebar_ok = True  # set False if this Files version won't cooperate
+        self.sidebar_timer = 0
+        self.early_uris = []  # local files seen before the mountpoint was known
 
         Gio.bus_watch_name_on_connection(
             self.bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
@@ -69,6 +70,10 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
             None, IFACE, "StatusChanged", OBJ_PATH, None,
             Gio.DBusSignalFlags.NONE, self._on_status_changed,
         )
+        # Know the mountpoint before Files lists anything, if onedriver is up.
+        reply = self._call_sync("GetMountpoint", None)
+        if reply:
+            self._set_mount(reply[0])
 
     # ---- daemon presence ----
 
@@ -78,27 +83,36 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
                 (mount,) = bus.call_finish(res).unpack()
             except GLib.Error:
                 return
-            # mounts[0] is the canonical spelling the daemon uses in signals.
-            # Also accept /home/... when /home is a symlink to /var/home.
-            # (realpath of the parent dirs only, never inside the mount)
-            canonical = os.path.join(os.path.realpath(os.path.dirname(mount)),
-                                     os.path.basename(mount))
-            mounts = [canonical]
-            for home in (os.path.expanduser("~"), "/home/" + os.path.basename(os.path.expanduser("~"))):
-                real_home = os.path.realpath(home)
-                if canonical.startswith(real_home + "/"):
-                    alias = home + canonical[len(real_home):]
-                    if alias not in mounts:
-                        mounts.append(alias)
-            self.mounts = mounts
-            self.bookmark_uris = {Gio.File.new_for_path(m).get_uri() for m in mounts}
-            if self.sidebar_ok and not self.sidebars:
-                GLib.timeout_add(SIDEBAR_CHECK_MS, self._sidebar_tick)
-            self._sidebar_tick()
-            self._ensure_folder_icon(mount)
-            self._invalidate_all()
+            self._set_mount(mount)
 
         self._call("GetMountpoint", None, done)
+
+    def _set_mount(self, mount):
+        # mounts[0] is the canonical spelling the daemon uses in signals.
+        # Also accept /home/... when /home is a symlink to /var/home.
+        # (realpath of the parent dirs only, never inside the mount)
+        canonical = os.path.join(os.path.realpath(os.path.dirname(mount)),
+                                 os.path.basename(mount))
+        mounts = [canonical]
+        for home in (os.path.expanduser("~"), "/home/" + os.path.basename(os.path.expanduser("~"))):
+            real_home = os.path.realpath(home)
+            if canonical.startswith(real_home + "/"):
+                alias = home + canonical[len(real_home):]
+                if alias not in mounts:
+                    mounts.append(alias)
+        changed = mounts != self.mounts
+        self.mounts = mounts
+        self.bookmark_uris = {Gio.File.new_for_path(m).get_uri() for m in mounts}
+        if self.sidebar_ok and not self.sidebar_timer:
+            self.sidebar_timer = GLib.timeout_add(SIDEBAR_CHECK_MS, self._sidebar_tick)
+        self._sidebar_tick()
+        self._ensure_folder_icon(mount)
+        if changed:
+            # files Files showed before we knew the mountpoint
+            early, self.early_uris = self.early_uris, []
+            for uri in early:
+                Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
+            self._invalidate_all()
 
     @staticmethod
     def _ensure_folder_icon(mount):
@@ -149,6 +163,7 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
         except Exception as e:  # never let this break Files
             print("onedriver-sync: sidebar icon disabled:", e)
             self.sidebar_ok = False
+            self.sidebar_timer = 0
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
 
@@ -201,19 +216,25 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
     def _on_name_vanished(self, conn, name):
         had = bool(self.mounts)
         self.mounts = []
+        self.status.clear()
+        self.prefetched.clear()
         if had:
             self._invalidate_all()
 
     def _invalidate_all(self):
+        self.status.clear()
+        self.prefetched.clear()
         for uri in list(self.uris.values()):
             Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
 
     def _on_status_changed(self, conn, sender, path, iface, signal, params):
         (paths,) = params.unpack()
-        for p in paths:
-            uri = self.uris.get(p)
-            if uri:
-                Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
+        stale = [p for p in paths if p in self.status]
+        for p in stale:
+            # keep showing the old emblem until the new status arrives
+            self.wanted.add(p)
+        if stale:
+            self._schedule_fetch()
 
     # ---- helpers ----
 
@@ -251,51 +272,67 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
 
     # ---- emblems ----
 
-    def update_file_info_full(self, provider, handle, closure, file):
+    def update_file_info(self, file):
         path = self._path_in_mount(file)
         if path is None:
-            return Nautilus.OperationResult.COMPLETE
+            if not self.mounts and file.get_uri_scheme() == "file" \
+                    and len(self.early_uris) < 5000:
+                self.early_uris.append(file.get_uri())
+            return
         if len(self.uris) > MAX_URI_CACHE:
             self.uris.clear()
+            self.status.clear()
+            self.prefetched.clear()
         self.uris[path] = file.get_uri()
-        self.queue.append(_Pending(handle, closure, file, path))
-        if not self.flush_scheduled:
-            self.flush_scheduled = True
-            GLib.timeout_add(30, self._flush)
-        return Nautilus.OperationResult.IN_PROGRESS
+        status = self.status.get(path)
+        if status is None:
+            self._prefetch_dir(os.path.dirname(path))
+            status = self.status.get(path)
+        if status is None:
+            self.wanted.add(path)
+            self._schedule_fetch()
+        elif status:
+            file.add_emblem("emblem-onedriver-" + status)
 
-    def cancel_update(self, provider, handle):
-        for p in self.queue:
-            if p.handle == handle:
-                p.cancelled = True
-        if handle in self.inflight:
-            self.inflight[handle].cancelled = True
+    def _prefetch_dir(self, parent):
+        if parent in self.prefetched or not parent.startswith(self.mounts[0]):
+            return
+        self.prefetched.add(parent)  # once; later changes arrive via signals
+        reply = self._call_sync("GetChildrenStatus", GLib.Variant("(s)", (parent,)),
+                                timeout=DIR_PREFETCH_TIMEOUT_MS)
+        if not reply:
+            return
+        names, statuses = reply
+        for name, st in zip(names, statuses):
+            self.status[parent + "/" + name] = st
 
-    def _flush(self):
-        self.flush_scheduled = False
-        batch = [p for p in self.queue if not p.cancelled]
-        self.queue = []
-        if not batch:
+    def _schedule_fetch(self):
+        if not self.fetch_scheduled:
+            self.fetch_scheduled = True
+            GLib.timeout_add(50, self._fetch)
+
+    def _fetch(self):
+        self.fetch_scheduled = False
+        if not self.mounts or not self.wanted:
+            self.wanted.clear()
             return GLib.SOURCE_REMOVE
-        for p in batch:
-            self.inflight[p.handle] = p
+        batch = list(self.wanted)
+        self.wanted.clear()
 
         def done(bus, res):
             try:
                 (statuses,) = bus.call_finish(res).unpack()
             except GLib.Error:
-                statuses = [""] * len(batch)
-            for p, status in zip(batch, statuses):
-                self.inflight.pop(p.handle, None)
-                if p.cancelled:
+                return  # daemon gone; the name watcher resets state
+            for p, st in zip(batch, statuses):
+                if self.status.get(p) == st:
                     continue
-                if status:
-                    p.file.add_emblem("emblem-onedriver-" + status)
-                Nautilus.info_provider_update_complete_invoke(
-                    p.closure, self, p.handle, Nautilus.OperationResult.COMPLETE
-                )
+                self.status[p] = st
+                uri = self.uris.get(p)
+                if uri:
+                    Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
 
-        self._call("GetStatus", GLib.Variant("(as)", ([p.path for p in batch],)), done)
+        self._call("GetStatus", GLib.Variant("(as)", (batch,)), done)
         return GLib.SOURCE_REMOVE
 
     # ---- context menu ----

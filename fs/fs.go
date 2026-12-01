@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -470,6 +471,8 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 		Uint64("nodeID", in.NodeId).
 		Str("id", id).
 		Str("path", path).
+		Uint32("pid", in.Caller.Pid).
+		Str("comm", callerComm(in.Caller.Pid)).
 		Logger()
 
 	flags := int(in.Flags)
@@ -877,4 +880,14 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 
 	// whew! item renamed
 	return fuse.OK
+}
+
+// callerComm returns the process name of a FUSE caller, for logging which
+// program triggered an open (and therefore a download).
+func callerComm(pid uint32) string {
+	comm, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/comm")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(comm))
 }
