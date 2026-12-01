@@ -9,7 +9,9 @@
 # are batched and asynchronous so they never block the Files UI thread.
 #
 # Install: copy to ~/.local/share/nautilus-python/extensions/ and run
-# `nautilus -q`. Emblem icons go in ~/.local/share/icons/hicolor/scalable/emblems/.
+# `nautilus -q`. Icons: desktop/icons/emblem-* -> ~/.local/share/icons/hicolor/scalable/emblems/,
+# folder-onedriver*.svg -> ~/.local/share/icons/hicolor/scalable/places/ (symbolic too:
+# hicolor does not index symbolic/places).
 
 import os
 
