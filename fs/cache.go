@@ -37,6 +37,9 @@ type Filesystem struct {
 	// tracks currently open directories
 	opendirsM sync.RWMutex
 	opendirs  map[uint64][]*Inode
+
+	// cached drive/quota info for StatFs
+	driveCache driveCache
 }
 
 // boltdb buckets

@@ -120,13 +120,13 @@ func isNameRestricted(name string) bool {
 func (f *Filesystem) StatFs(cancel <-chan struct{}, in *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {
 	ctx := log.With().Str("op", "StatFs").Logger()
 	ctx.Debug().Msg("")
-	drive, err := graph.GetDrive(f.auth)
+	drive, err := f.driveCache.get(f.auth)
 	if err != nil {
 		return fuse.EREMOTEIO
 	}
 
 	if drive.DriveType == graph.DriveTypePersonal {
-		ctx.Warn().Msg("Personal OneDrive accounts do not show number of files, " +
+		ctx.Debug().Msg("Personal OneDrive accounts do not show number of files, " +
 			"inode counts reported by onedriver will be bogus.")
 	} else if drive.Quota.Total == 0 { // <-- check for if microsoft ever fixes their API
 		ctx.Warn().Msg("OneDrive for Business accounts do not report quotas, " +
