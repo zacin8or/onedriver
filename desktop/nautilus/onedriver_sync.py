@@ -3,6 +3,7 @@
 # - Sync status emblems (cloud / local / always-kept / syncing / error)
 # - Right-click: "Always keep on this device", "Stop keeping on this device",
 #   "Free up space"
+# - Cloud folder icon on the mountpoint, and on its sidebar bookmark
 #
 # Talks to onedriver's D-Bus service (io.github.onedriver.Sync). Status lookups
 # are batched and asynchronous so they never block the Files UI thread.
@@ -15,7 +16,8 @@ import os
 import gi
 
 gi.require_version("Nautilus", "4.1")
-from gi.repository import Gio, GLib, GObject, Nautilus
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gio, GLib, GObject, Gtk, Nautilus
 
 BUS_NAME = "io.github.onedriver.Sync"
 OBJ_PATH = "/io/github/onedriver/Sync"
@@ -25,6 +27,11 @@ MENU_TIMEOUT_MS = 300  # menus are built synchronously; keep this short
 MAX_MENU_FILES = 50
 MAX_URI_CACHE = 50000
 FOLDER_ICON = "folder-onedriver"
+SIDEBAR_ICON = "folder-onedriver-symbolic"
+SIDEBAR_CHECK_MS = 1000
+# subtrees that can't contain the sidebar but can be huge (file views)
+_SKIP_TYPES = ("NautilusFilesView", "NautilusGridView", "NautilusListView",
+               "GtkGridView", "GtkListView", "GtkColumnView")
 
 
 class _Pending:
@@ -47,6 +54,10 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
         self.inflight = {}  # handle -> _Pending
         self.flush_scheduled = False
         self.uris = {}  # real path -> uri Nautilus used, for invalidation
+        self.bookmark_uris = set()  # file:// URIs of the mount, any spelling
+        self.sidebars = {}  # id(window) -> (window, sidebar widget)
+        self.sidebar_icon = Gio.ThemedIcon.new(SIDEBAR_ICON)
+        self.sidebar_ok = True  # set False if this Files version won't cooperate
 
         Gio.bus_watch_name_on_connection(
             self.bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
@@ -78,6 +89,10 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
                     if alias not in mounts:
                         mounts.append(alias)
             self.mounts = mounts
+            self.bookmark_uris = {Gio.File.new_for_path(m).get_uri() for m in mounts}
+            if self.sidebar_ok and not self.sidebars:
+                GLib.timeout_add(SIDEBAR_CHECK_MS, self._sidebar_tick)
+            self._sidebar_tick()
             self._ensure_folder_icon(mount)
             self._invalidate_all()
 
@@ -104,6 +119,70 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
 
         f.query_info_async("metadata::custom-icon-name,metadata::custom-icon",
                            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, None, got)
+
+    # ---- sidebar bookmark icon ----
+    #
+    # Files has no API for this: bookmarks always get a generic folder icon in
+    # the sidebar. Its sidebar rows (NautilusSidebarRow) do have a writable
+    # "start-icon" property, so we find the row for the mount and set it. If a
+    # future Files version changes this, it silently does nothing.
+
+    def _sidebar_tick(self):
+        if not self.sidebar_ok:
+            return GLib.SOURCE_REMOVE
+        try:
+            self._apply_sidebar_icons()
+        except Exception as e:  # never let this break Files
+            print("onedriver-sync: sidebar icon disabled:", e)
+            self.sidebar_ok = False
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _apply_sidebar_icons(self):
+        if not self.bookmark_uris:
+            return
+        toplevels = Gtk.Window.get_toplevels()
+        live = set()
+        for i in range(toplevels.get_n_items()):
+            win = toplevels.get_item(i)
+            live.add(id(win))
+            cached = self.sidebars.get(id(win))
+            sidebar = cached[1] if cached and cached[0] is win else None
+            if sidebar is None or sidebar.get_root() is not win:
+                sidebar = self._find(win, "NautilusSidebar")
+                if sidebar is None:
+                    continue
+                self.sidebars[id(win)] = (win, sidebar)
+            self._fix_rows(sidebar)
+        for key in list(self.sidebars):
+            if key not in live:
+                del self.sidebars[key]
+
+    def _find(self, widget, type_name):
+        name = type(widget).__gtype__.name
+        if name == type_name:
+            return widget
+        if name in _SKIP_TYPES:
+            return None
+        child = widget.get_first_child()
+        while child is not None:
+            found = self._find(child, type_name)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    def _fix_rows(self, widget):
+        if type(widget).__gtype__.name == "NautilusSidebarRow":
+            if widget.get_property("uri") in self.bookmark_uris:
+                icon = widget.get_property("start-icon")
+                if not (isinstance(icon, Gio.ThemedIcon) and SIDEBAR_ICON in icon.get_names()):
+                    widget.set_property("start-icon", self.sidebar_icon)
+            return
+        child = widget.get_first_child()
+        while child is not None:
+            self._fix_rows(child)
+            child = child.get_next_sibling()
 
     def _on_name_vanished(self, conn, name):
         had = bool(self.mounts)
