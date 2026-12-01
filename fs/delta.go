@@ -58,6 +58,15 @@ func (f *Filesystem) DeltaLoop(interval time.Duration) {
 			// failures should explicitly be ignored the second time around as per docs
 			f.applyDelta(deltas[id])
 		}
+		if len(deltas) > 0 {
+			for id := range deltas {
+				f.markChanged(id)
+			}
+			select {
+			case f.sync.kick <- struct{}{}:
+			default:
+			}
+		}
 
 		if !f.IsOffline() {
 			f.SerializeAll()

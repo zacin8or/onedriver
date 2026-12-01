@@ -1,0 +1,197 @@
+package main
+
+// D-Bus API for desktop integration (file manager emblems/menus, tray).
+//
+//   bus name:  io.github.onedriver.Sync
+//   object:    /io/github/onedriver/Sync
+//   interface: io.github.onedriver.Sync1
+//
+// All paths are absolute filesystem paths under the mountpoint.
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/godbus/dbus/v5/introspect"
+	"github.com/jstaf/onedriver/fs"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	dbusName  = "io.github.onedriver.Sync"
+	dbusPath  = dbus.ObjectPath("/io/github/onedriver/Sync")
+	dbusIface = "io.github.onedriver.Sync1"
+)
+
+type syncService struct {
+	fs     *fs.Filesystem
+	mounts []string // mountpoint spellings (as given + symlinks resolved)
+	mount  string   // canonical (symlinks resolved)
+}
+
+// rel converts an absolute path to a mount-relative one.
+func (s *syncService) rel(path string) (string, bool) {
+	path = filepath.Clean(path)
+	for _, m := range s.mounts {
+		if path == m {
+			return "/", true
+		}
+		if strings.HasPrefix(path, m+"/") {
+			return strings.TrimPrefix(path, m), true
+		}
+	}
+	return "", false
+}
+
+func (s *syncService) GetMountpoint() (string, *dbus.Error) {
+	return s.mount, nil
+}
+
+// GetStatus returns one status per path: cloud, local, pinned, syncing,
+// error, or "" if unknown.
+func (s *syncService) GetStatus(paths []string) ([]string, *dbus.Error) {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		if r, ok := s.rel(p); ok {
+			out[i] = string(s.fs.StatusPath(r))
+		}
+	}
+	return out, nil
+}
+
+// GetItemInfo returns status plus whether the item is pinned directly or via
+// a parent folder.
+func (s *syncService) GetItemInfo(path string) (string, bool, bool, *dbus.Error) {
+	r, ok := s.rel(path)
+	if !ok {
+		return "", false, false, nil
+	}
+	direct, inherited := s.fs.IsPinnedPath(r)
+	return string(s.fs.StatusPath(r)), direct, inherited, nil
+}
+
+func (s *syncService) Pin(path string) *dbus.Error {
+	r, ok := s.rel(path)
+	if !ok {
+		return dbus.MakeFailedError(errNotInMount)
+	}
+	if err := s.fs.Pin(r); err != nil {
+		return dbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+func (s *syncService) Unpin(path string) *dbus.Error {
+	r, ok := s.rel(path)
+	if !ok {
+		return dbus.MakeFailedError(errNotInMount)
+	}
+	if err := s.fs.Unpin(r); err != nil {
+		return dbus.MakeFailedError(err)
+	}
+	return nil
+}
+
+func (s *syncService) FreeSpace(path string) (uint64, *dbus.Error) {
+	r, ok := s.rel(path)
+	if !ok {
+		return 0, dbus.MakeFailedError(errNotInMount)
+	}
+	freed, err := s.fs.FreeSpace(r)
+	if err != nil {
+		return 0, dbus.MakeFailedError(err)
+	}
+	return freed, nil
+}
+
+type activityEntry struct {
+	Path   string
+	Kind   string
+	Detail string
+	Time   int64
+}
+
+// GetActivity returns (online, in-flight transfers, recent events newest
+// first). Entries are (path, kind, detail, unix time).
+func (s *syncService) GetActivity() (bool, []activityEntry, []activityEntry, *dbus.Error) {
+	active, recent := s.fs.SyncActivity()
+	conv := func(in []fs.Activity) []activityEntry {
+		out := make([]activityEntry, 0, len(in))
+		for _, a := range in {
+			var t int64
+			if !a.Time.IsZero() {
+				t = a.Time.Unix()
+			}
+			out = append(out, activityEntry{s.abs(a.Path), a.Kind, a.Detail, t})
+		}
+		return out
+	}
+	return !s.fs.IsOffline(), conv(active), conv(recent), nil
+}
+
+func (s *syncService) abs(rel string) string {
+	if rel == "/" || rel == "" {
+		return s.mount
+	}
+	return s.mount + "/" + strings.TrimPrefix(rel, "/")
+}
+
+type dbusErr string
+
+func (e dbusErr) Error() string { return string(e) }
+
+const errNotInMount = dbusErr("path is not inside the onedriver mount")
+
+// startDBus exports the sync service on the session bus. Failures are logged
+// and otherwise ignored; the filesystem works without it.
+func startDBus(filesystem *fs.Filesystem, mountpoint string) {
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		log.Warn().Err(err).Msg("No session bus, desktop integration disabled.")
+		return
+	}
+	canonical := mountpoint
+	if p, err := filepath.EvalSymlinks(filepath.Dir(mountpoint)); err == nil {
+		canonical = filepath.Join(p, filepath.Base(mountpoint))
+	}
+	svc := &syncService{fs: filesystem, mount: canonical, mounts: []string{canonical}}
+	if canonical != mountpoint {
+		svc.mounts = append(svc.mounts, mountpoint)
+	}
+
+	if err := conn.Export(svc, dbusPath, dbusIface); err != nil {
+		log.Warn().Err(err).Msg("Could not export D-Bus object.")
+		return
+	}
+	node := &introspect.Node{
+		Name: string(dbusPath),
+		Interfaces: []introspect.Interface{
+			introspect.IntrospectData,
+			{
+				Name:    dbusIface,
+				Methods: introspect.Methods(svc),
+				Signals: []introspect.Signal{
+					{Name: "StatusChanged", Args: []introspect.Arg{{Name: "paths", Type: "as"}}},
+				},
+			},
+		},
+	}
+	conn.Export(introspect.NewIntrospectable(node), dbusPath, "org.freedesktop.DBus.Introspectable")
+
+	reply, err := conn.RequestName(dbusName, dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		log.Warn().Err(err).Msg("Could not own D-Bus name " + dbusName +
+			" (another onedriver mount?), desktop integration disabled for this mount.")
+		return
+	}
+
+	filesystem.SetSyncListener(func(paths []string) {
+		abs := make([]string, len(paths))
+		for i, p := range paths {
+			abs[i] = svc.abs(p)
+		}
+		conn.Emit(dbusPath, dbusIface+".StatusChanged", abs)
+	})
+	log.Info().Str("name", dbusName).Msg("Desktop integration D-Bus service started.")
+}

@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -501,9 +502,23 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 		return fuse.OK
 	}
 
+	var remoteHash string
+	if inode.DriveItem.File != nil {
+		remoteHash = inode.DriveItem.File.Hashes.QuickXorHash
+	}
+	if f.isVerified(id, fd, remoteHash) {
+		// already hashed this exact cache file before, skip re-hashing
+		ctx.Debug().Msg("Found verified content in cache.")
+		if st, err := fd.Stat(); err == nil {
+			inode.DriveItem.Size = uint64(st.Size())
+		}
+		return fuse.OK
+	}
+
 	if inode.VerifyChecksum(graph.QuickXORHashStream(fd)) {
 		// disk content is only used if the checksums match
 		ctx.Info().Msg("Found content in cache.")
+		f.markVerified(id, fd, remoteHash)
 
 		// we check size ourselves in case the API file sizes are WRONG (it happens)
 		st, err := fd.Stat()
@@ -529,8 +544,13 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 	defer f.content.Delete(tempID)
 
 	// replace content only on a match
+	f.trackDownloadStart(id, path)
 	size, err := graph.GetItemContentStream(id, f.auth, temp)
-	if err != nil || !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
+	if err == nil && !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
+		err = errors.New("checksum mismatch")
+	}
+	f.trackDownloadDone(id, path, err)
+	if err != nil {
 		ctx.Error().Err(err).Msg("Failed to fetch remote content.")
 		return fuse.EREMOTEIO
 	}
@@ -539,6 +559,7 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 	fd.Truncate(0)
 	io.Copy(fd, temp)
 	inode.DriveItem.Size = size
+	f.markVerified(id, fd, remoteHash)
 	return fuse.OK
 }
 

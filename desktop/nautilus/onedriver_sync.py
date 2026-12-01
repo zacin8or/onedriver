@@ -1,0 +1,252 @@
+# onedriver desktop integration for GNOME Files (Nautilus).
+#
+# - Sync status emblems (cloud / local / always-kept / syncing / error)
+# - Right-click: "Always keep on this device", "Stop keeping on this device",
+#   "Free up space"
+#
+# Talks to onedriver's D-Bus service (io.github.onedriver.Sync). Status lookups
+# are batched and asynchronous so they never block the Files UI thread.
+#
+# Install: copy to ~/.local/share/nautilus-python/extensions/ and run
+# `nautilus -q`. Emblem icons go in ~/.local/share/icons/hicolor/scalable/emblems/.
+
+import os
+
+import gi
+
+gi.require_version("Nautilus", "4.1")
+from gi.repository import Gio, GLib, GObject, Nautilus
+
+BUS_NAME = "io.github.onedriver.Sync"
+OBJ_PATH = "/io/github/onedriver/Sync"
+IFACE = "io.github.onedriver.Sync1"
+CALL_TIMEOUT_MS = 3000
+MENU_TIMEOUT_MS = 300  # menus are built synchronously; keep this short
+MAX_MENU_FILES = 50
+MAX_URI_CACHE = 50000
+
+
+class _Pending:
+    __slots__ = ("handle", "closure", "file", "path", "cancelled")
+
+    def __init__(self, handle, closure, file, path):
+        self.handle = handle
+        self.closure = closure
+        self.file = file
+        self.path = path
+        self.cancelled = False
+
+
+class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
+    def __init__(self):
+        super().__init__()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.mounts = []  # mountpoint spellings, e.g. /var/home/u/OneDrive + /home/u/OneDrive
+        self.queue = []
+        self.inflight = {}  # handle -> _Pending
+        self.flush_scheduled = False
+        self.uris = {}  # real path -> uri Nautilus used, for invalidation
+
+        Gio.bus_watch_name_on_connection(
+            self.bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
+            self._on_name_appeared, self._on_name_vanished,
+        )
+        self.bus.signal_subscribe(
+            None, IFACE, "StatusChanged", OBJ_PATH, None,
+            Gio.DBusSignalFlags.NONE, self._on_status_changed,
+        )
+
+    # ---- daemon presence ----
+
+    def _on_name_appeared(self, conn, name, owner):
+        def done(bus, res):
+            try:
+                (mount,) = bus.call_finish(res).unpack()
+            except GLib.Error:
+                return
+            # mounts[0] is the canonical spelling the daemon uses in signals.
+            # Also accept /home/... when /home is a symlink to /var/home.
+            # (realpath of the parent dirs only, never inside the mount)
+            canonical = os.path.join(os.path.realpath(os.path.dirname(mount)),
+                                     os.path.basename(mount))
+            mounts = [canonical]
+            for home in (os.path.expanduser("~"), "/home/" + os.path.basename(os.path.expanduser("~"))):
+                real_home = os.path.realpath(home)
+                if canonical.startswith(real_home + "/"):
+                    alias = home + canonical[len(real_home):]
+                    if alias not in mounts:
+                        mounts.append(alias)
+            self.mounts = mounts
+            self._invalidate_all()
+
+        self._call("GetMountpoint", None, done)
+
+    def _on_name_vanished(self, conn, name):
+        had = bool(self.mounts)
+        self.mounts = []
+        if had:
+            self._invalidate_all()
+
+    def _invalidate_all(self):
+        for uri in list(self.uris.values()):
+            Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
+
+    def _on_status_changed(self, conn, sender, path, iface, signal, params):
+        (paths,) = params.unpack()
+        for p in paths:
+            uri = self.uris.get(p)
+            if uri:
+                Nautilus.FileInfo.create_for_uri(uri).invalidate_extension_info()
+
+    # ---- helpers ----
+
+    def _call(self, method, params, callback, timeout=CALL_TIMEOUT_MS):
+        self.bus.call(
+            BUS_NAME, OBJ_PATH, IFACE, method, params, None,
+            Gio.DBusCallFlags.NO_AUTO_START, timeout, None, callback,
+        )
+
+    def _call_sync(self, method, params, timeout=MENU_TIMEOUT_MS):
+        try:
+            return self.bus.call_sync(
+                BUS_NAME, OBJ_PATH, IFACE, method, params, None,
+                Gio.DBusCallFlags.NO_AUTO_START, timeout, None,
+            ).unpack()
+        except GLib.Error:
+            return None
+
+    def _path_in_mount(self, file):
+        # Pure string matching: this runs on the Files UI thread, and any
+        # syscall on the FUSE mount (even lstat) can block on onedriver.
+        if not self.mounts or file.get_uri_scheme() != "file":
+            return None
+        loc = file.get_location()
+        path = loc.get_path() if loc else None
+        if not path:
+            return None
+        canonical = self.mounts[0]
+        for m in self.mounts:
+            if path == m:
+                return canonical
+            if path.startswith(m + "/"):
+                return canonical + path[len(m):]
+        return None
+
+    # ---- emblems ----
+
+    def update_file_info_full(self, provider, handle, closure, file):
+        path = self._path_in_mount(file)
+        if path is None:
+            return Nautilus.OperationResult.COMPLETE
+        if len(self.uris) > MAX_URI_CACHE:
+            self.uris.clear()
+        self.uris[path] = file.get_uri()
+        self.queue.append(_Pending(handle, closure, file, path))
+        if not self.flush_scheduled:
+            self.flush_scheduled = True
+            GLib.timeout_add(30, self._flush)
+        return Nautilus.OperationResult.IN_PROGRESS
+
+    def cancel_update(self, provider, handle):
+        for p in self.queue:
+            if p.handle == handle:
+                p.cancelled = True
+        if handle in self.inflight:
+            self.inflight[handle].cancelled = True
+
+    def _flush(self):
+        self.flush_scheduled = False
+        batch = [p for p in self.queue if not p.cancelled]
+        self.queue = []
+        if not batch:
+            return GLib.SOURCE_REMOVE
+        for p in batch:
+            self.inflight[p.handle] = p
+
+        def done(bus, res):
+            try:
+                (statuses,) = bus.call_finish(res).unpack()
+            except GLib.Error:
+                statuses = [""] * len(batch)
+            for p, status in zip(batch, statuses):
+                self.inflight.pop(p.handle, None)
+                if p.cancelled:
+                    continue
+                if status:
+                    p.file.add_emblem("emblem-onedriver-" + status)
+                Nautilus.info_provider_update_complete_invoke(
+                    p.closure, self, p.handle, Nautilus.OperationResult.COMPLETE
+                )
+
+        self._call("GetStatus", GLib.Variant("(as)", ([p.path for p in batch],)), done)
+        return GLib.SOURCE_REMOVE
+
+    # ---- context menu ----
+
+    def get_file_items(self, files):
+        paths = [self._path_in_mount(f) for f in files]
+        if not files or any(p is None for p in paths) or len(paths) > MAX_MENU_FILES:
+            return []
+        return self._items(paths, "OneDriverSync::sel")
+
+    def get_background_items(self, folder):
+        path = self._path_in_mount(folder)
+        if path is None:
+            return []
+        return self._items([path], "OneDriverSync::bg")
+
+    def _items(self, paths, prefix):
+        infos = []
+        for p in paths:
+            info = self._call_sync("GetItemInfo", GLib.Variant("(s)", (p,)))
+            if info is None:
+                return []  # daemon not responding; don't offer actions
+            infos.append(info)  # (status, pinned_direct, pinned_inherited)
+
+        items = []
+        all_kept = all(inherited for _, _, inherited in infos)
+        any_direct = any(direct for _, direct, _ in infos)
+        only_inherited = all(inherited and not direct for _, direct, inherited in infos)
+
+        if not all_kept:
+            keep = Nautilus.MenuItem(
+                name=prefix + "::keep",
+                label="Always Keep on This Device",
+                tip="Download now and keep available offline",
+            )
+            keep.connect("activate", self._run, "Pin", paths)
+            items.append(keep)
+        if any_direct:
+            unkeep = Nautilus.MenuItem(
+                name=prefix + "::unkeep",
+                label="Stop Keeping on This Device",
+                tip="Downloaded files stay until you free up space",
+            )
+            unkeep.connect("activate", self._run, "Unpin", paths)
+            items.append(unkeep)
+
+        has_local = any(s in ("local", "pinned", "syncing", "error") for s, _, _ in infos)
+        free = Nautilus.MenuItem(
+            name=prefix + "::free",
+            label="Free Up Space",
+            tip=(
+                "A parent folder is set to always keep on this device"
+                if only_inherited
+                else "Remove downloaded copies; files stay available online"
+            ),
+            sensitive=has_local and not only_inherited,
+        )
+        free.connect("activate", self._run, "FreeSpace", paths)
+        items.append(free)
+        return items
+
+    def _run(self, _item, method, paths):
+        for p in paths:
+            self._call(method, GLib.Variant("(s)", (p,)), self._ignore, timeout=-1)
+
+    @staticmethod
+    def _ignore(bus, res):
+        try:
+            bus.call_finish(res)
+        except GLib.Error as e:
+            print("onedriver-sync:", e.message)

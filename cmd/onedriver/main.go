@@ -127,6 +127,7 @@ func main() {
 	filesystem := fs.NewFilesystem(auth, cachePath)
 	go filesystem.DeltaLoop(30 * time.Second)
 	xdgVolumeInfo(filesystem, auth)
+	startDBus(filesystem, absMountPath)
 
 	server, err := fuse.NewServer(filesystem, mountpoint, &fuse.MountOptions{
 		Name:          "onedriver",

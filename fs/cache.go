@@ -40,6 +40,12 @@ type Filesystem struct {
 
 	// cached drive/quota info for StatFs
 	driveCache driveCache
+
+	// sync status tracking for desktop integration
+	sync *syncTracker
+
+	// id -> verifiedContent, see content_verify.go
+	verified sync.Map
 }
 
 // boltdb buckets
@@ -147,7 +153,12 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 	fs.root = root.ID()
 	fs.InsertID(fs.root, root)
 
+	fs.sync = newSyncTracker()
+	fs.loadPins()
+	fs.loadVerified()
 	fs.uploads = NewUploadManager(2*time.Second, db, fs, auth)
+	go fs.notifyLoop()
+	go fs.pinLoop()
 
 	if !fs.IsOffline() {
 		// .Trash-UID is used by "gio trash" for user trash, create it if it

@@ -55,6 +55,11 @@ func NewUploadManager(duration time.Duration, db *bolt.DB, fs *Filesystem, auth 
 			}
 			session.cancel(auth) // uploads are currently non-resumable
 			manager.sessions[session.ID] = session
+			path := "/" + session.Name
+			if inode := fs.GetID(session.ID); inode != nil {
+				path = inode.Path()
+			}
+			fs.trackUploadQueued(session.ID, path)
 			return nil
 		})
 	})
@@ -105,7 +110,13 @@ func (u *UploadManager) uploadLoop(duration time.Duration) {
 							Err(session).
 							Int("retries", session.retries).
 							Msg("Upload session failed too many times, cancelling session.")
+						path := "/" + session.Name
+						if inode := u.fs.GetID(session.ID); inode != nil {
+							path = inode.Path()
+						}
 						u.finishUpload(session.ID)
+						u.fs.trackUploadDone(session.OldID, session.ID, path, session)
+						continue
 					}
 
 					log.Warn().
@@ -147,6 +158,11 @@ func (u *UploadManager) uploadLoop(duration time.Duration) {
 					// the old ID is the one that was used to add it to the queue.
 					// cleanup the session.
 					u.finishUpload(session.OldID)
+					path := "/" + session.Name
+					if inode := u.fs.GetID(session.ID); inode != nil {
+						path = inode.Path()
+					}
+					u.fs.trackUploadDone(session.OldID, session.ID, path, nil)
 				}
 			}
 		}
@@ -158,6 +174,7 @@ func (u *UploadManager) QueueUpload(inode *Inode) error {
 	data := u.fs.getInodeContent(inode)
 	session, err := NewUploadSession(inode, data)
 	if err == nil {
+		u.fs.trackUploadQueued(inode.ID(), inode.Path())
 		u.queue <- session
 	}
 	return err
@@ -165,6 +182,7 @@ func (u *UploadManager) QueueUpload(inode *Inode) error {
 
 // CancelUpload is used to kill any pending uploads for a session
 func (u *UploadManager) CancelUpload(id string) {
+	u.fs.trackUploadCancelled(id)
 	u.deletionQueue <- id
 }
 
