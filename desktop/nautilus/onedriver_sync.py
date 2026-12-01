@@ -111,11 +111,23 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
                 info = f.query_info_finish(res)
             except GLib.Error:
                 return
-            if info.get_attribute_string("metadata::custom-icon-name") or \
-                    info.get_attribute_string("metadata::custom-icon"):
+            if info.get_attribute_string("metadata::custom-icon"):
+                return  # user's (or our) icon already set
+            name = info.get_attribute_string("metadata::custom-icon-name")
+            if name and name != FOLDER_ICON:
+                return
+            # Files only honours metadata::custom-icon (a file URI) for folders
+            icon_path = None
+            for d in [GLib.get_user_data_dir()] + list(GLib.get_system_data_dirs()):
+                p = os.path.join(d, "icons/hicolor/scalable/places", FOLDER_ICON + ".svg")
+                if os.path.exists(p):
+                    icon_path = p
+                    break
+            if icon_path is None:
                 return
             info = Gio.FileInfo()
-            info.set_attribute_string("metadata::custom-icon-name", FOLDER_ICON)
+            info.set_attribute_string("metadata::custom-icon",
+                                      Gio.File.new_for_path(icon_path).get_uri())
             f.set_attributes_async(info, Gio.FileQueryInfoFlags.NONE,
                                    GLib.PRIORITY_LOW, None, lambda f, r: None)
 
