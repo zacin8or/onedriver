@@ -640,7 +640,7 @@ func (f *Filesystem) Unpin(path string) error {
 		return errors.New("no such item: " + path)
 	}
 	f.dropQueued(path)
-	f.forEachCached(inode, func(i *Inode) {
+	f.forEachItem(inode, func(i *Inode) {
 		f.sync.mu.Lock()
 		pinned := f.sync.pinned[i.ID()]
 		f.sync.mu.Unlock()
@@ -671,7 +671,7 @@ func (f *Filesystem) FreeSpace(path string) (uint64, error) {
 	f.Unpin(path)
 
 	var freed uint64
-	f.forEachCached(inode, func(i *Inode) {
+	f.forEachItem(inode, func(i *Inode) {
 		if i.IsDir() {
 			return
 		}
@@ -717,6 +717,28 @@ func (f *Filesystem) forEachCached(inode *Inode, fn func(*Inode)) {
 		if child := f.GetID(childID); child != nil {
 			f.forEachCached(child, fn)
 		}
+	}
+}
+
+// forEachItem is forEachCached, but loads folder contents that aren't known
+// yet (from the database or server). For explicit user actions on a folder
+// that hasn't been opened since onedriver started.
+func (f *Filesystem) forEachItem(inode *Inode, fn func(*Inode)) {
+	fn(inode)
+	if !inode.IsDir() {
+		return
+	}
+	children, err := f.GetChildrenID(inode.ID(), f.auth)
+	if err != nil {
+		f.forEachCached(inode, func(i *Inode) {
+			if i != inode {
+				fn(i)
+			}
+		})
+		return
+	}
+	for _, child := range children {
+		f.forEachItem(child, fn)
 	}
 }
 
