@@ -11,6 +11,7 @@ package main
 import (
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -198,14 +199,11 @@ func (e dbusErr) Error() string { return string(e) }
 
 const errNotInMount = dbusErr("path is not inside the onedriver mount")
 
-// startDBus exports the sync service on the session bus. Failures are logged
-// and otherwise ignored; the filesystem works without it.
+// startDBus exports the sync service on the session bus and keeps it
+// exported: onedriver outlives login sessions, and the session bus restarts
+// on logout, so a dropped connection is re-established. Failures are logged
+// and otherwise ignored; the filesystem works without D-Bus.
 func startDBus(filesystem *fs.Filesystem, mountpoint string) {
-	conn, err := dbus.ConnectSessionBus()
-	if err != nil {
-		log.Warn().Err(err).Msg("No session bus, desktop integration disabled.")
-		return
-	}
 	canonical := mountpoint
 	if p, err := filepath.EvalSymlinks(filepath.Dir(mountpoint)); err == nil {
 		canonical = filepath.Join(p, filepath.Base(mountpoint))
@@ -215,9 +213,43 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 		svc.mounts = append(svc.mounts, mountpoint)
 	}
 
+	go func() {
+		const maxDelay = 30 * time.Second
+		delay := time.Second
+		failures := 0
+		for {
+			conn, err := serveDBus(svc)
+			if err == nil {
+				log.Info().Str("name", dbusName).Msg("Desktop integration D-Bus service started.")
+				delay, failures = time.Second, 0
+				<-conn.Context().Done()
+				log.Info().Msg("Lost the session bus connection, reconnecting.")
+			} else {
+				if failures == 0 {
+					log.Warn().Err(err).Msg("Desktop integration D-Bus service unavailable, will keep retrying.")
+				}
+				failures++
+			}
+			time.Sleep(delay)
+			if delay *= 2; delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}()
+}
+
+// serveDBus connects to the session bus, exports svc and claims the bus name.
+func serveDBus(svc *syncService) (*dbus.Conn, error) {
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*dbus.Conn, error) {
+		conn.Close()
+		return nil, err
+	}
 	if err := conn.Export(svc, dbusPath, dbusIface); err != nil {
-		log.Warn().Err(err).Msg("Could not export D-Bus object.")
-		return
+		return fail(err)
 	}
 	node := &introspect.Node{
 		Name: string(dbusPath),
@@ -236,21 +268,22 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 	conn.Export(introspect.NewIntrospectable(node), dbusPath, "org.freedesktop.DBus.Introspectable")
 
 	reply, err := conn.RequestName(dbusName, dbus.NameFlagDoNotQueue)
-	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
-		log.Warn().Err(err).Msg("Could not own D-Bus name " + dbusName +
-			" (another onedriver mount?), desktop integration disabled for this mount.")
-		return
+	if err != nil {
+		return fail(err)
+	}
+	if reply != dbus.RequestNameReplyPrimaryOwner {
+		return fail(dbusErr("bus name " + dbusName + " is taken (another onedriver mount?)"))
 	}
 
-	filesystem.SetSyncListener(func(paths []string) {
+	svc.fs.SetSyncListener(func(paths []string) {
 		abs := make([]string, len(paths))
 		for i, p := range paths {
 			abs[i] = svc.abs(p)
 		}
 		conn.Emit(dbusPath, dbusIface+".StatusChanged", abs)
 	})
-	filesystem.SetTransferListener(func() {
+	svc.fs.SetTransferListener(func() {
 		conn.Emit(dbusPath, dbusIface+".TransfersChanged")
 	})
-	log.Info().Str("name", dbusName).Msg("Desktop integration D-Bus service started.")
+	return conn, nil
 }
