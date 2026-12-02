@@ -48,6 +48,17 @@ func (s *syncService) rel(path string) (string, bool) {
 	return "", false
 }
 
+// spelling returns which mountpoint spelling path uses ("" if none).
+func (s *syncService) spelling(path string) string {
+	path = filepath.Clean(path)
+	for _, root := range thumbnailRoots(s.mounts) {
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return root
+		}
+	}
+	return ""
+}
+
 func (s *syncService) GetMountpoint() (string, *dbus.Error) {
 	return s.mount, nil
 }
@@ -71,6 +82,9 @@ func (s *syncService) GetChildrenStatus(dir string) ([]string, []string, *dbus.E
 	r, ok := s.rel(dir)
 	if !ok {
 		return nil, nil, nil
+	}
+	if root := s.spelling(dir); root != "" {
+		s.fs.NoteThumbnailRoot(root) // the path as the file manager has it
 	}
 	s.fs.FolderViewedPath(r) // the Files extension asks when it shows a folder
 	m, ok := s.fs.ChildrenStatus(r)

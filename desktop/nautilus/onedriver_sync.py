@@ -286,7 +286,11 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
         self.uris[path] = file.get_uri()
         status = self.status.get(path)
         if status is None:
-            self._prefetch_dir(os.path.dirname(path))
+            # pass the folder as Files spells it (/home vs /var/home): onedriver
+            # writes thumbnails for the spelling in use
+            loc = file.get_location()
+            shown = os.path.dirname(loc.get_path()) if loc else None
+            self._prefetch_dir(os.path.dirname(path), shown)
             status = self.status.get(path)
         if status is None:
             self.wanted.add(path)
@@ -294,11 +298,11 @@ class OneDriverSync(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvide
         elif status:
             file.add_emblem("emblem-onedriver-" + status)
 
-    def _prefetch_dir(self, parent):
+    def _prefetch_dir(self, parent, shown=None):
         if parent in self.prefetched or not parent.startswith(self.mounts[0]):
             return
         self.prefetched.add(parent)  # once; later changes arrive via signals
-        reply = self._call_sync("GetChildrenStatus", GLib.Variant("(s)", (parent,)),
+        reply = self._call_sync("GetChildrenStatus", GLib.Variant("(s)", (shown or parent,)),
                                 timeout=DIR_PREFETCH_TIMEOUT_MS)
         if not reply:
             return

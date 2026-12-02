@@ -64,6 +64,7 @@ var thumbSem = make(chan struct{}, thumbWorkers)
 type thumbSeeder struct {
 	mu       sync.Mutex
 	roots    []string                 // absolute mountpoint spellings
+	used     map[string]bool          // spellings a file manager was seen using
 	busyDirs map[string]bool          // dirs being seeded
 	inflight map[string]chan struct{} // file id -> done
 	none     map[string]uint64        // file id -> mtime known to have no thumbnail
@@ -91,6 +92,21 @@ type thumbJob struct {
 	id, name, path string // path is mount-relative
 	mtime, size    uint64
 	local          bool
+	allSizes       bool // write every size, not just the one file managers use
+}
+
+// sizes returns the sizes to write. Ahead of time only x-large (512 px, what
+// GNOME Files requests) is written; when a thumbnailer asks for a file the
+// file manager wanted a size that wasn't there, so every size is written.
+func (job thumbJob) sizes() []struct {
+	dir   string
+	px    int
+	graph string
+} {
+	if job.allSizes {
+		return thumbSizes
+	}
+	return thumbSizes[len(thumbSizes)-1:]
 }
 
 func (f *Filesystem) newThumbJob(inode *Inode) thumbJob {
@@ -131,10 +147,30 @@ func thumbName(uri string) string {
 	return hex.EncodeToString(sum[:]) + ".png"
 }
 
+// NoteThumbnailRoot records which mountpoint spelling a file manager uses, so
+// thumbnails are only written for spellings that are actually used.
+func (f *Filesystem) NoteThumbnailRoot(root string) {
+	f.thumbs.mu.Lock()
+	if f.thumbs.used == nil {
+		f.thumbs.used = make(map[string]bool)
+	}
+	f.thumbs.used[root] = true
+	f.thumbs.mu.Unlock()
+}
+
 func (f *Filesystem) thumbURIs(path string) []string {
 	f.thumbs.mu.Lock()
 	roots := f.thumbs.roots
+	var used []string
+	for _, r := range roots {
+		if f.thumbs.used[r] {
+			used = append(used, r)
+		}
+	}
 	f.thumbs.mu.Unlock()
+	if len(used) > 0 {
+		roots = used // until a file manager is seen, write every spelling
+	}
 	out := make([]string, 0, len(roots))
 	for _, root := range roots {
 		out = append(out, fileURI(root+"/"+strings.TrimPrefix(path, "/")))
@@ -174,7 +210,7 @@ func (f *Filesystem) hasThumbnail(job thumbJob) bool {
 	cache := thumbCacheDir()
 	for _, uri := range f.thumbURIs(job.path) {
 		name := thumbName(uri)
-		for _, s := range thumbSizes {
+		for _, s := range job.sizes() {
 			if thumbMTime(filepath.Join(cache, s.dir, name)) != int64(job.mtime) {
 				return false
 			}
@@ -186,7 +222,7 @@ func (f *Filesystem) hasThumbnail(job thumbJob) bool {
 // encodeThumb encodes img as PNG with the freedesktop metadata chunks.
 func encodeThumb(img image.Image, uri string, mtime uint64) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); err != nil {
+	if err := (&png.Encoder{CompressionLevel: png.BestCompression}).Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	raw := buf.Bytes()
@@ -299,6 +335,8 @@ func (f *Filesystem) seedDir(dirID string, s DesktopSettings) {
 			}
 		}
 	}
+	log.Debug().Str("dirID", dirID).Int("embedded", len(embedded)).Int("cloud", len(cloud)).
+		Msg("Seeding thumbnails.")
 	if len(embedded)+len(cloud) == 0 {
 		return
 	}
@@ -387,7 +425,7 @@ func (f *Filesystem) produceThumb(job thumbJob, urls graph.ThumbnailURLs) error 
 	if parse := embeddedPreviewKind(job.name); parse != nil && s.EmbeddedPreviews {
 		img, err := parse(f.contentReader(job), job.size)
 		if err == nil {
-			for _, size := range thumbSizes {
+			for _, size := range job.sizes() {
 				if err := f.writeThumb(job, size.dir, scaleToFit(img, size.px)); err != nil {
 					return err
 				}
@@ -424,7 +462,7 @@ func (f *Filesystem) produceThumb(job thumbJob, urls graph.ThumbnailURLs) error 
 	if err != nil {
 		return err
 	}
-	for _, size := range thumbSizes {
+	for _, size := range job.sizes() {
 		if err := f.writeThumb(job, size.dir, scaleToFit(img, size.px)); err != nil {
 			return err
 		}
@@ -509,6 +547,7 @@ func isThumbnailer(tid uint32) bool {
 func (f *Filesystem) serveThumbnailerOpen(inode *Inode) {
 	f.FolderViewed(inode.ParentID())
 	job := f.newThumbJob(inode)
+	job.allSizes = true // the file manager wants a size that may not exist yet
 	f.thumbs.mu.Lock()
 	noneAt, known := f.thumbs.none[job.id]
 	f.thumbs.mu.Unlock()

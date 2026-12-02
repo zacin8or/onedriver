@@ -202,6 +202,8 @@ func (f *Filesystem) FolderViewed(dirID string) {
 	}
 	go func() {
 		children, err := f.GetChildrenID(dirID, f.auth)
+		log.Debug().Str("path", dir.Path()).Int("children", len(children)).Err(err).
+			Msg("Folder viewed, preparing thumbnails and previews.")
 		if err != nil {
 			return
 		}
