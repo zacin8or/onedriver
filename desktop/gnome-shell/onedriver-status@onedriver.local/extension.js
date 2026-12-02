@@ -140,7 +140,7 @@ class TransferItem extends PopupMenu.PopupBaseMenuItem {
             icon_name: KIND[t.kind]?.icon ?? 'emblem-synchronizing-symbolic',
             style_class: 'popup-menu-icon',
         }));
-        const box = new St.BoxLayout({vertical: true, x_expand: true, width: BAR_WIDTH, style_class: 'onedriver-rows'});
+        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true, width: BAR_WIDTH, style_class: 'onedriver-rows'});
         box.add_child(new St.Label({text: basename(t.path), style_class: 'onedriver-title'}));
         this._bar = new ProgressBar(BAR_WIDTH);
         box.add_child(this._bar);
@@ -174,7 +174,7 @@ class CardRow extends St.BoxLayout {
         }
         this._program = programName(t, app);
         this.add_child(new St.Icon({gicon, icon_size: 32, y_align: Clutter.ActorAlign.CENTER}));
-        const box = new St.BoxLayout({vertical: true, x_expand: true, width: CARD_BAR_WIDTH, style_class: 'onedriver-rows'});
+        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true, width: CARD_BAR_WIDTH, style_class: 'onedriver-rows'});
         box.add_child(new St.Label({text: `Downloading ${basename(t.path)}`, style_class: 'onedriver-title'}));
         this._bar = new ProgressBar(CARD_BAR_WIDTH);
         box.add_child(this._bar);
@@ -200,7 +200,7 @@ class DownloadCard extends St.BoxLayout {
     _init(anchor, onCancel) {
         super._init({
             style_class: 'onedriver-card',
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             visible: false,
             opacity: 0,
         });
@@ -281,7 +281,7 @@ class ActivityItem extends PopupMenu.PopupBaseMenuItem {
             icon_name: iconName,
             style_class: isError ? 'popup-menu-icon onedriver-error' : 'popup-menu-icon',
         }));
-        const box = new St.BoxLayout({vertical: true, x_expand: true});
+        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true});
         box.add_child(new St.Label({text: title, style_class: 'onedriver-title'}));
         box.add_child(new St.Label({text: subtitle, style_class: 'onedriver-subtitle'}));
         this.add_child(box);
