@@ -54,3 +54,4 @@ debian/files
 
 # desktop integration: the Shell extension dir matches onedriver-*/ above
 !desktop/gnome-shell/onedriver-status@onedriver.local/
+desktop/gnome-shell/*/schemas/gschemas.compiled

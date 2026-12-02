@@ -46,6 +46,13 @@ type Filesystem struct {
 
 	// id -> verifiedContent, see content_verify.go
 	verified sync.Map
+
+	// desktop settings, see desktop_settings.go
+	settingsM sync.RWMutex
+	settings  DesktopSettings
+
+	// thumbnail cache seeding, see thumbnails.go
+	thumbs *thumbSeeder
 }
 
 // boltdb buckets
@@ -156,6 +163,8 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 	fs.sync = newSyncTracker()
 	fs.loadPins()
 	fs.loadVerified()
+	fs.loadSettings()
+	fs.thumbs = newThumbSeeder()
 	fs.uploads = NewUploadManager(2*time.Second, db, fs, auth)
 	go fs.notifyLoop()
 	go fs.pinLoop()

@@ -11,6 +11,7 @@ package main
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -26,6 +27,8 @@ const (
 )
 
 type syncService struct {
+	connM  sync.Mutex
+	c      *dbus.Conn // current session bus connection
 	fs     *fs.Filesystem
 	mounts []string // mountpoint spellings (as given + symlinks resolved)
 	mount  string   // canonical (symlinks resolved)
@@ -164,16 +167,74 @@ type transferEntry struct {
 }
 
 // GetTransfers returns in-flight transfers as (path, kind, program, pid,
-// bytes done, bytes total, elapsed ms, foreground). foreground is true when a
-// program is blocked opening the file. Upload byte counts are not tracked.
-func (s *syncService) GetTransfers() ([]transferEntry, *dbus.Error) {
-	ts := s.fs.Transfers()
+// bytes done, bytes total, elapsed ms, foreground), followed by queued
+// downloads (kind "queued", at most 500), plus the full queue length.
+// foreground is true when a program is blocked opening the file. Upload byte
+// counts are not tracked.
+func (s *syncService) GetTransfers() ([]transferEntry, uint32, *dbus.Error) {
+	ts, queued := s.fs.Transfers()
 	out := make([]transferEntry, 0, len(ts))
 	for _, t := range ts {
 		out = append(out, transferEntry{s.abs(t.Path), t.Kind, t.Program, t.Pid,
 			t.Done, t.Total, uint64(t.Elapsed.Milliseconds()), t.Foreground})
 	}
-	return out, nil
+	return out, uint32(queued), nil
+}
+
+// settingsMap converts settings to a{sv} (keys match the JSON names).
+func settingsMap(st fs.DesktopSettings) map[string]dbus.Variant {
+	return map[string]dbus.Variant{
+		"cloudThumbnails":   dbus.MakeVariant(st.CloudThumbnails),
+		"blockThumbnailers": dbus.MakeVariant(st.BlockThumbnailers),
+		"embeddedPreviews":  dbus.MakeVariant(st.EmbeddedPreviews),
+		"pinCheckMinutes":   dbus.MakeVariant(int32(st.PinCheckMinutes)),
+	}
+}
+
+// GetSettings returns the desktop integration settings.
+func (s *syncService) GetSettings() (map[string]dbus.Variant, *dbus.Error) {
+	return settingsMap(s.fs.Settings()), nil
+}
+
+// SetSetting changes one setting. Emits SettingsChanged.
+func (s *syncService) SetSetting(key string, value dbus.Variant) *dbus.Error {
+	var bad bool
+	st := s.fs.UpdateSettings(func(st *fs.DesktopSettings) {
+		switch v := value.Value().(type) {
+		case bool:
+			switch key {
+			case "cloudThumbnails":
+				st.CloudThumbnails = v
+			case "blockThumbnailers":
+				st.BlockThumbnailers = v
+			case "embeddedPreviews":
+				st.EmbeddedPreviews = v
+			default:
+				bad = true
+			}
+		case int32:
+			if key == "pinCheckMinutes" {
+				st.PinCheckMinutes = int(v)
+			} else {
+				bad = true
+			}
+		default:
+			bad = true
+		}
+	})
+	if bad {
+		return dbus.MakeFailedError(dbusErr("unknown setting or wrong type: " + key))
+	}
+	if conn := s.conn(); conn != nil {
+		conn.Emit(dbusPath, dbusIface+".SettingsChanged", settingsMap(st))
+	}
+	return nil
+}
+
+func (s *syncService) conn() *dbus.Conn {
+	s.connM.Lock()
+	defer s.connM.Unlock()
+	return s.c
 }
 
 // CancelTransfer cancels an in-flight download. A program waiting to open the
@@ -212,6 +273,7 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 	if canonical != mountpoint {
 		svc.mounts = append(svc.mounts, mountpoint)
 	}
+	filesystem.SetThumbnailRoots(thumbnailRoots(svc.mounts))
 
 	go func() {
 		const maxDelay = 30 * time.Second
@@ -238,6 +300,26 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 	}()
 }
 
+// thumbnailRoots lists the mountpoint spellings file managers may use. On
+// Fedora Atomic /home is a symlink to /var/home and both appear in URIs.
+func thumbnailRoots(mounts []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, m := range mounts {
+		add(m)
+		if strings.HasPrefix(m, "/var/home/") {
+			add(strings.TrimPrefix(m, "/var"))
+		}
+	}
+	return out
+}
+
 // serveDBus connects to the session bus, exports svc and claims the bus name.
 func serveDBus(svc *syncService) (*dbus.Conn, error) {
 	conn, err := dbus.ConnectSessionBus()
@@ -261,6 +343,7 @@ func serveDBus(svc *syncService) (*dbus.Conn, error) {
 				Signals: []introspect.Signal{
 					{Name: "StatusChanged", Args: []introspect.Arg{{Name: "paths", Type: "as"}}},
 					{Name: "TransfersChanged"},
+					{Name: "SettingsChanged", Args: []introspect.Arg{{Name: "settings", Type: "a{sv}"}}},
 				},
 			},
 		},
@@ -285,5 +368,8 @@ func serveDBus(svc *syncService) (*dbus.Conn, error) {
 	svc.fs.SetTransferListener(func() {
 		conn.Emit(dbusPath, dbusIface+".TransfersChanged")
 	})
+	svc.connM.Lock()
+	svc.c = conn
+	svc.connM.Unlock()
 	return conn, nil
 }

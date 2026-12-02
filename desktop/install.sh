@@ -68,6 +68,7 @@ EOF
 install -Dm644 "$repo/desktop/nautilus/onedriver_sync.py" "$nautilus_ext"
 rm -rf "$shell_ext" && mkdir -p "$(dirname "$shell_ext")"
 cp -r "$repo/desktop/gnome-shell/$shell_uuid" "$shell_ext"
+glib-compile-schemas "$shell_ext/schemas"
 install -d "$icons/emblems" "$icons/places"
 install -m644 "$repo"/desktop/icons/emblem-onedriver-*.svg "$icons/emblems/"
 # symbolic icon goes in scalable/places too: hicolor doesn't index symbolic/places

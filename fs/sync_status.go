@@ -30,6 +30,7 @@ const (
 	StatusLocal   SyncStatus = "local"   // content cached locally and current
 	StatusPinned  SyncStatus = "pinned"  // "always keep on this device"
 	StatusSyncing SyncStatus = "syncing" // uploading, downloading or pending
+	StatusQueued  SyncStatus = "queued"  // kept on this device, waiting to download
 	StatusError   SyncStatus = "error"   // last transfer failed
 )
 
@@ -45,7 +46,7 @@ type Activity struct {
 const (
 	maxRecentActivity = 50
 	maxStatusWalk     = 5000 // max nodes visited when aggregating a folder
-	pinSweepInterval  = 5 * time.Minute
+	maxQueueListed    = 500  // queue entries returned to UIs
 )
 
 var bucketPinned = []byte("pinned")
@@ -58,21 +59,26 @@ type syncTracker struct {
 	failed    map[string]Activity
 	recent    []Activity
 	pinned    map[string]bool
+	queue     []queuedItem    // kept files waiting to download, in order
+	queued    map[string]bool // ids in queue
 
 	pending     map[string]struct{} // ids whose status changed since last flush
 	listener    func(paths []string)
 	onTransfers func()        // called right away when a transfer starts or ends
 	kick        chan struct{} // wakes the pin sweeper
+	queueReady  chan struct{} // wakes the queue worker
 }
 
 func newSyncTracker() *syncTracker {
 	return &syncTracker{
-		uploads:   make(map[string]string),
-		downloads: make(map[string]*download),
-		failed:    make(map[string]Activity),
-		pinned:    make(map[string]bool),
-		pending:   make(map[string]struct{}),
-		kick:      make(chan struct{}, 1),
+		uploads:    make(map[string]string),
+		downloads:  make(map[string]*download),
+		failed:     make(map[string]Activity),
+		pinned:     make(map[string]bool),
+		queued:     make(map[string]bool),
+		pending:    make(map[string]struct{}),
+		kick:       make(chan struct{}, 1),
+		queueReady: make(chan struct{}, 1),
 	}
 }
 
@@ -279,7 +285,7 @@ func (f *Filesystem) CancelDownload(path string) bool {
 // Transfer describes an in-flight upload or download for progress UIs.
 type Transfer struct {
 	Path       string
-	Kind       string // download, upload
+	Kind       string // download, upload, queued
 	Program    string // process name of the program that opened the file
 	Pid        uint32
 	Done       uint64 // bytes so far (0 for uploads: not tracked)
@@ -288,11 +294,13 @@ type Transfer struct {
 	Foreground bool // a program is waiting for this download
 }
 
-// Transfers lists in-flight transfers, oldest first.
-func (f *Filesystem) Transfers() []Transfer {
+// Transfers lists in-flight transfers (oldest first), then uploads, then up
+// to maxQueueListed queued downloads in queue order. queued is the full
+// queue length.
+func (f *Filesystem) Transfers() (out []Transfer, queued int) {
 	f.sync.mu.Lock()
 	defer f.sync.mu.Unlock()
-	out := make([]Transfer, 0, len(f.sync.downloads)+len(f.sync.uploads))
+	out = make([]Transfer, 0, len(f.sync.downloads)+len(f.sync.uploads))
 	now := time.Now()
 	for _, d := range f.sync.downloads {
 		out = append(out, Transfer{
@@ -305,7 +313,13 @@ func (f *Filesystem) Transfers() []Transfer {
 	for _, p := range f.sync.uploads {
 		out = append(out, Transfer{Path: p, Kind: "upload"})
 	}
-	return out
+	for i, item := range f.sync.queue {
+		if i >= maxQueueListed {
+			break
+		}
+		out = append(out, Transfer{Path: item.path, Kind: "queued", Total: item.size})
+	}
+	return out, len(f.sync.queue)
 }
 
 // callerProcess maps a FUSE caller (a thread id) to its process id and
@@ -395,6 +409,7 @@ func (f *Filesystem) fileStatus(inode *Inode, pinned bool) SyncStatus {
 	_, failed := f.sync.failed[id]
 	_, up := f.sync.uploads[id]
 	_, down := f.sync.downloads[id]
+	queued := f.sync.queued[id]
 	f.sync.mu.Unlock()
 	switch {
 	case failed:
@@ -406,8 +421,8 @@ func (f *Filesystem) fileStatus(inode *Inode, pinned bool) SyncStatus {
 			return StatusPinned
 		}
 		return StatusLocal
-	case pinned:
-		return StatusSyncing // waiting for the pin sweeper to download it
+	case pinned || queued:
+		return StatusQueued // waiting for the pin sweeper to download it
 	default:
 		return StatusCloud
 	}
@@ -422,8 +437,8 @@ func (f *Filesystem) Status(inode *Inode) SyncStatus {
 	}
 
 	var (
-		visited                        int
-		anyError, anySyncing, anyCloud bool
+		visited                                   int
+		anyError, anySyncing, anyQueued, anyCloud bool
 	)
 	var walk func(dir *Inode)
 	walk = func(dir *Inode) {
@@ -452,6 +467,8 @@ func (f *Filesystem) Status(inode *Inode) SyncStatus {
 				anyError = true
 			case StatusSyncing:
 				anySyncing = true
+			case StatusQueued:
+				anyQueued = true
 			case StatusCloud:
 				anyCloud = true
 			}
@@ -464,9 +481,11 @@ func (f *Filesystem) Status(inode *Inode) SyncStatus {
 		return StatusError
 	case anySyncing:
 		return StatusSyncing
+	case anyQueued:
+		return StatusQueued
 	case pinned:
 		if anyCloud {
-			return StatusSyncing
+			return StatusQueued
 		}
 		return StatusPinned
 	case anyCloud || visited > maxStatusWalk:
@@ -606,10 +625,7 @@ func (f *Filesystem) Pin(path string) error {
 	}
 	f.setPinned(inode.ID(), true)
 	f.markSubtreeChanged(inode)
-	select {
-	case f.sync.kick <- struct{}{}:
-	default:
-	}
+	go f.enqueueFirst(inode)
 	return nil
 }
 
@@ -618,8 +634,12 @@ func (f *Filesystem) Pin(path string) error {
 func (f *Filesystem) Unpin(path string) error {
 	inode := f.GetCachedPath(path)
 	if inode == nil {
+		inode, _ = f.GetPath(path, f.auth)
+	}
+	if inode == nil {
 		return errors.New("no such item: " + path)
 	}
+	f.dropQueued(path)
 	f.forEachCached(inode, func(i *Inode) {
 		f.sync.mu.Lock()
 		pinned := f.sync.pinned[i.ID()]
@@ -636,6 +656,9 @@ func (f *Filesystem) Unpin(path string) error {
 // (no pending local changes, not open). Returns bytes freed.
 func (f *Filesystem) FreeSpace(path string) (uint64, error) {
 	inode := f.GetCachedPath(path)
+	if inode == nil {
+		inode, _ = f.GetPath(path, f.auth)
+	}
 	if inode == nil {
 		return 0, errors.New("no such item: " + path)
 	}
@@ -699,45 +722,186 @@ func (f *Filesystem) forEachCached(inode *Inode, fn func(*Inode)) {
 
 // pinLoop downloads everything under pinned items, on demand and periodically
 // (to pick up new remote files).
+type queuedItem struct {
+	id, path string
+	size     uint64
+}
+
+// pinLoop keeps pinned items downloaded. One goroutine finds pinned files
+// that aren't downloaded (when kicked by a pin, a delta or a settings change,
+// and every check interval) and queues them; another downloads the queue one
+// file at a time as soon as anything is queued.
 func (f *Filesystem) pinLoop() {
-	timer := time.NewTicker(pinSweepInterval)
+	go f.queueWorker()
 	for {
 		select {
 		case <-f.sync.kick:
-		case <-timer.C:
+		case <-time.After(f.Settings().pinInterval()):
 		}
+		f.enqueuePinned()
+	}
+}
+
+// queueWorker downloads queued files in order.
+func (f *Filesystem) queueWorker() {
+	for {
 		if f.IsOffline() {
+			f.clearQueue()
+		}
+		item, ok := f.popQueue()
+		if !ok {
+			select {
+			case <-f.sync.queueReady:
+			case <-time.After(30 * time.Second):
+			}
 			continue
 		}
-		f.sync.mu.Lock()
-		ids := make([]string, 0, len(f.sync.pinned))
-		for id := range f.sync.pinned {
-			ids = append(ids, id)
+		inode := f.GetID(item.id)
+		if inode != nil && f.isPinned(inode) && !f.hasLocalContent(inode) {
+			f.fetchContent(inode)
 		}
-		f.sync.mu.Unlock()
-		for _, id := range ids {
-			if inode := f.GetID(id); inode != nil {
-				f.downloadTree(inode)
-			}
+		f.markChanged(item.id)
+	}
+}
+
+// enqueuePinned walks every pinned item and queues files not yet downloaded.
+func (f *Filesystem) enqueuePinned() {
+	if f.IsOffline() {
+		return
+	}
+	f.sync.mu.Lock()
+	ids := make([]string, 0, len(f.sync.pinned))
+	for id := range f.sync.pinned {
+		ids = append(ids, id)
+	}
+	f.sync.mu.Unlock()
+	for _, id := range ids {
+		if inode := f.GetID(id); inode != nil {
+			f.enqueueTree(inode)
 		}
 	}
 }
 
-func (f *Filesystem) downloadTree(inode *Inode) {
+// enqueueFirst queues a newly pinned item's files ahead of everything else.
+func (f *Filesystem) enqueueFirst(inode *Inode) {
+	var items []queuedItem
+	f.collectMissing(inode, &items)
+	f.sync.mu.Lock()
+	front := items[:0]
+	for _, item := range items {
+		if f.sync.queued[item.id] {
+			// already queued further back: move it forward
+			for k, q := range f.sync.queue {
+				if q.id == item.id {
+					f.sync.queue = append(f.sync.queue[:k], f.sync.queue[k+1:]...)
+					break
+				}
+			}
+		}
+		f.sync.queued[item.id] = true
+		f.sync.pending[item.id] = struct{}{}
+		front = append(front, item)
+	}
+	f.sync.queue = append(append([]queuedItem(nil), front...), f.sync.queue...)
+	f.sync.mu.Unlock()
+	f.queueChanged()
+}
+
+// collectMissing lists files under inode that aren't downloaded.
+func (f *Filesystem) collectMissing(inode *Inode, out *[]queuedItem) {
 	if inode.IsDir() {
 		children, err := f.GetChildrenID(inode.ID(), f.auth)
 		if err != nil {
 			return
 		}
 		for _, child := range children {
-			f.downloadTree(child)
+			f.collectMissing(child, out)
 		}
 		return
 	}
-	if f.hasLocalContent(inode) || f.IsOffline() {
+	id := inode.ID()
+	if isLocalID(id) || f.hasLocalContent(inode) {
 		return
 	}
-	f.fetchContent(inode)
+	*out = append(*out, queuedItem{id: id, path: inode.Path(), size: inode.Size()})
+}
+
+func (f *Filesystem) queueChanged() {
+	select {
+	case f.sync.queueReady <- struct{}{}:
+	default:
+	}
+	f.transfersChanged()
+}
+
+func (f *Filesystem) enqueueTree(inode *Inode) {
+	if inode.IsDir() {
+		children, err := f.GetChildrenID(inode.ID(), f.auth)
+		if err != nil {
+			return
+		}
+		for _, child := range children {
+			f.enqueueTree(child)
+		}
+		return
+	}
+	id := inode.ID()
+	if isLocalID(id) || f.hasLocalContent(inode) {
+		return
+	}
+	item := queuedItem{id: id, path: inode.Path(), size: inode.Size()}
+	f.sync.mu.Lock()
+	added := !f.sync.queued[id]
+	if added {
+		f.sync.queued[id] = true
+		f.sync.queue = append(f.sync.queue, item)
+		f.sync.pending[id] = struct{}{}
+	}
+	f.sync.mu.Unlock()
+	if added {
+		f.queueChanged()
+	}
+}
+
+func (f *Filesystem) popQueue() (queuedItem, bool) {
+	f.sync.mu.Lock()
+	defer f.sync.mu.Unlock()
+	if len(f.sync.queue) == 0 {
+		return queuedItem{}, false
+	}
+	item := f.sync.queue[0]
+	f.sync.queue[0] = queuedItem{}
+	f.sync.queue = f.sync.queue[1:]
+	delete(f.sync.queued, item.id)
+	return item, true
+}
+
+// dropQueued removes queued files at or under path (mount-relative).
+func (f *Filesystem) dropQueued(path string) {
+	f.sync.mu.Lock()
+	kept := f.sync.queue[:0]
+	for _, item := range f.sync.queue {
+		if item.path == path || strings.HasPrefix(item.path, strings.TrimSuffix(path, "/")+"/") {
+			delete(f.sync.queued, item.id)
+			f.sync.pending[item.id] = struct{}{}
+			continue
+		}
+		kept = append(kept, item)
+	}
+	f.sync.queue = kept
+	f.sync.mu.Unlock()
+	f.transfersChanged()
+}
+
+func (f *Filesystem) clearQueue() {
+	f.sync.mu.Lock()
+	for _, item := range f.sync.queue {
+		f.sync.pending[item.id] = struct{}{}
+	}
+	f.sync.queue = nil
+	f.sync.queued = make(map[string]bool)
+	f.sync.mu.Unlock()
+	f.transfersChanged()
 }
 
 // fetchContent downloads a file's content into the cache without leaving it

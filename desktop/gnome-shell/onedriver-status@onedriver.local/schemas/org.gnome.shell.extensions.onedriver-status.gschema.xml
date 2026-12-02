@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.onedriver-status"
+          path="/org/gnome/shell/extensions/onedriver-status/">
+    <key name="show-download-card" type="b">
+      <default>true</default>
+      <summary>Show download progress when a program is waiting for a file</summary>
+    </key>
+    <key name="download-card-delay" type="i">
+      <range min="0" max="10000"/>
+      <default>500</default>
+      <summary>Milliseconds a download must take before the progress card appears</summary>
+    </key>
+  </schema>
+</schemalist>

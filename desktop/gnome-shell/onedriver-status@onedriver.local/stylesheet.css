@@ -35,3 +35,6 @@
     spacing: 12px;
 }
 .onedriver-card-row { spacing: 12px; }
+
+.onedriver-scroll { max-height: 26em; }
+.onedriver-toggle { font-size: smaller; }

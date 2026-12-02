@@ -248,6 +248,7 @@ func (f *Filesystem) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.
 	f.opendirs[in.NodeId] = entries
 	f.opendirsM.Unlock()
 
+	f.seedDirAsync(dir)
 	return fuse.OK
 }
 
@@ -484,6 +485,15 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 	}
 
 	ctx.Debug().Msg("")
+
+	// thumbnailers would download the whole file; give them our thumbnail
+	if !isLocalID(id) && flags&(os.O_WRONLY|os.O_RDWR) == 0 &&
+		f.Settings().BlockThumbnailers && !f.hasLocalContent(inode) &&
+		isThumbnailer(in.Caller.Pid) {
+		ctx.Info().Msg("Not downloading for a thumbnailer, using a cached thumbnail instead.")
+		f.serveThumbnailerOpen(inode)
+		return fuse.EIO
+	}
 
 	// we have something on disk-
 	// verify content against what we're supposed to have

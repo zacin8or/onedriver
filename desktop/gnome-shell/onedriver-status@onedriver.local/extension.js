@@ -21,7 +21,8 @@ const MAX_ACTIVE = 8;
 const MAX_RECENT = 10;
 const POLL_SECONDS = 20; // online/offline has no signal
 const TRANSFER_POLL_MS = 150; // while anything is transferring
-const CARD_DELAY_MS = 500; // downloads quicker than this never show the card
+const QUEUE_PREVIEW = 3; // queued items shown before "Show more"
+const QUEUE_EXPANDED_MAX = 100; // queued items listed when expanded
 const BAR_WIDTH = 220;
 const CARD_BAR_WIDTH = 270;
 
@@ -32,6 +33,7 @@ const BACKGROUND = /thumbnail|glycin|localsearch|tracker|nautilus|gvfs|gst-|bwra
 const KIND = {
     upload: {icon: 'go-up-symbolic', verb: 'Uploaded', doing: 'Uploading'},
     download: {icon: 'go-down-symbolic', verb: 'Downloaded', doing: 'Downloading'},
+    queued: {icon: 'content-loading-symbolic', doing: 'Waiting to download'},
     freed: {icon: 'edit-clear-symbolic', verb: 'Freed up space'},
     cancelled: {icon: 'process-stop-symbolic', verb: 'Download cancelled'},
     error: {icon: 'dialog-warning-symbolic', verb: 'Failed'},
@@ -197,7 +199,7 @@ class CardRow extends St.BoxLayout {
 // Small card under the top bar listing downloads a program is blocked on.
 const DownloadCard = GObject.registerClass(
 class DownloadCard extends St.BoxLayout {
-    _init(anchor, onCancel) {
+    _init(anchor, settings, onCancel) {
         super._init({
             style_class: 'onedriver-card',
             orientation: Clutter.Orientation.VERTICAL,
@@ -205,13 +207,18 @@ class DownloadCard extends St.BoxLayout {
             opacity: 0,
         });
         this._anchor = anchor;
+        this._settings = settings;
         this._onCancel = onCancel;
         this._rows = new Map();
         Main.layoutManager.addTopChrome(this);
     }
 
     update(transfers) {
-        const shown = transfers.filter(t => wantsCard(t) && t.elapsedMs >= CARD_DELAY_MS);
+        const enabled = this._settings.get_boolean('show-download-card');
+        const delay = this._settings.get_int('download-card-delay');
+        const shown = enabled
+            ? transfers.filter(t => wantsCard(t) && t.elapsedMs >= delay)
+            : [];
         const keep = new Set(shown.map(t => t.path));
         for (const [path, row] of this._rows) {
             if (!keep.has(path)) {
@@ -273,6 +280,28 @@ class DownloadCard extends St.BoxLayout {
     }
 });
 
+// Menu row that runs a callback without closing the menu.
+const ToggleItem = GObject.registerClass(
+class ToggleItem extends PopupMenu.PopupBaseMenuItem {
+    _init(text, onToggle) {
+        super._init({style_class: 'onedriver-toggle'});
+        this.label = new St.Label({text, x_expand: true});
+        this.add_child(this.label);
+        this._icon = new St.Icon({icon_name: 'pan-down-symbolic', style_class: 'popup-menu-icon'});
+        this.add_child(this._icon);
+        this._onToggle = onToggle;
+    }
+
+    setExpanded(expanded, text) {
+        this.label.text = text;
+        this._icon.icon_name = expanded ? 'pan-up-symbolic' : 'pan-down-symbolic';
+    }
+
+    activate(_event) {
+        this._onToggle();
+    }
+});
+
 const ActivityItem = GObject.registerClass(
 class ActivityItem extends PopupMenu.PopupBaseMenuItem {
     _init(iconName, title, subtitle, isError) {
@@ -306,14 +335,38 @@ class Indicator extends PanelMenu.Button {
         this._icon = new St.Icon({style_class: 'system-status-icon'});
         this.add_child(this._icon);
 
-        // menu layout: header, Syncing (live), Recent, Open folder
+        this._settings = ext.getSettings();
+        this._queue = [];
+        this._queueTotal = 0;
+        this._queueExpanded = false;
+        this._queueKey = '';
+
+        // menu layout: header, scrolling list (Syncing, Waiting, Recent),
+        // Open folder, Settings
         this._header = new PopupMenu.PopupMenuItem('', {reactive: false});
         this._header.label.add_style_class_name('onedriver-header');
         this.menu.addMenuItem(this._header);
+
+        const scrollSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(scrollSection);
+        const list = new PopupMenu.PopupMenuSection();
+        scrollSection.addMenuItem(list); // connects item signals to the menu
+        scrollSection.box.remove_child(list.actor);
+        this._scroll = new St.ScrollView({
+            style_class: 'onedriver-scroll',
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+        });
+        this._scroll.child = list.actor;
+        scrollSection.box.add_child(this._scroll);
+
         this._activeSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._activeSection);
+        list.addMenuItem(this._activeSection);
+        this._queueSection = new PopupMenu.PopupMenuSection();
+        list.addMenuItem(this._queueSection);
         this._recentSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._recentSection);
+        list.addMenuItem(this._recentSection);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._openItem = new PopupMenu.PopupMenuItem('Open OneDrive Folder');
         this._openItem.connect('activate', () => {
@@ -322,8 +375,11 @@ class Indicator extends PanelMenu.Button {
                     Gio.File.new_for_path(this._mount).get_uri(), null);
         });
         this.menu.addMenuItem(this._openItem);
+        const prefsItem = new PopupMenu.PopupMenuItem('Settings');
+        prefsItem.connect('activate', () => ext.openPreferences());
+        this.menu.addMenuItem(prefsItem);
 
-        this._card = new DownloadCard(this, path => this._cancel(path));
+        this._card = new DownloadCard(this, this._settings, path => this._cancel(path));
 
         this.menu.connect('open-state-changed', (_m, open) => {
             if (open) {
@@ -346,7 +402,7 @@ class Indicator extends PanelMenu.Button {
             () => {
                 this._running = false;
                 this._recent = [];
-                this._setTransfers([]);
+                this._setTransfers([], 0);
                 this._renderRecent();
                 this._updateHeader();
             });
@@ -417,10 +473,10 @@ class Indicator extends PanelMenu.Button {
             this._transferPollId = 0;
         }
         this._transferCallPending = true;
-        this._call('GetTransfers', null, ([list]) => {
+        this._call('GetTransfers', null, ([list, queued]) => {
             this._transferCallPending = false;
-            this._setTransfers(list.map(parseTransfer));
-            if (this._transfers.length && this._running) {
+            this._setTransfers(list.map(parseTransfer), queued);
+            if ((this._transfers.length || this._queueTotal) && this._running) {
                 this._transferPollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TRANSFER_POLL_MS, () => {
                     this._transferPollId = 0;
                     this._pollTransfers();
@@ -432,13 +488,16 @@ class Indicator extends PanelMenu.Button {
         });
     }
 
-    _setTransfers(transfers) {
+    _setTransfers(all, queueTotal) {
         const hadAny = this._transfers.length > 0;
-        this._transfers = transfers;
-        this._card.update(transfers);
+        this._transfers = all.filter(t => t.kind !== 'queued');
+        this._queue = all.filter(t => t.kind === 'queued');
+        this._queueTotal = Math.max(queueTotal, this._queue.length);
+        this._card.update(this._transfers);
         this._renderActive();
+        this._renderQueue();
         this._updateHeader();
-        if (hadAny && !transfers.length)
+        if (hadAny && !this._transfers.length)
             this._queueRefresh(); // pick up "Downloaded" entries in Recent
     }
 
@@ -463,9 +522,12 @@ class Indicator extends PanelMenu.Button {
         } else if (!this._online) {
             state = 'offline';
             header = 'Offline. Changes will sync when you reconnect';
-        } else if (n) {
+        } else if (n || this._queueTotal) {
+            const q = this._queueTotal;
             state = 'syncing';
-            header = `Syncing ${n} item${n === 1 ? '' : 's'}`;
+            header = n ? `Syncing ${n} item${n === 1 ? '' : 's'}` : '';
+            if (q)
+                header += n ? ` · ${q} waiting` : `${q} item${q === 1 ? '' : 's'} waiting to download`;
         } else if (errors) {
             state = 'error';
             header = `${errors} item${errors === 1 ? '' : 's'} couldn't sync`;
@@ -505,6 +567,47 @@ class Indicator extends PanelMenu.Button {
         if (this._activeOverflow > 0)
             this._activeSection.addMenuItem(new PopupMenu.PopupMenuItem(
                 `and ${this._activeOverflow} more…`, {reactive: false}));
+    }
+
+    // "Waiting to download": the first few queued files, the rest behind a
+    // Show more toggle. Rebuilt only when what's visible changes.
+    _renderQueue() {
+        const limit = this._queueExpanded ? QUEUE_EXPANDED_MAX : QUEUE_PREVIEW;
+        const shown = this._queue.slice(0, limit);
+        const key = `${this._queueTotal}|${this._queueExpanded}|${shown.map(t => t.path).join('\n')}`;
+        if (key === this._queueKey)
+            return;
+        this._queueKey = key;
+
+        this._queueSection.removeAll();
+        if (!this._queueTotal) {
+            this._queueExpanded = false;
+            return;
+        }
+        this._queueSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(
+            `Waiting to download (${this._queueTotal})`));
+        for (const t of shown) {
+            const size = t.total ? `${GLib.format_size(t.total)} · ` : '';
+            const item = new ActivityItem('content-loading-symbolic', basename(t.path),
+                `${size}${this._relDir(t.path)}`, false);
+            item.connect('activate', () => this._showInFiles(t.path));
+            this._queueSection.addMenuItem(item);
+        }
+        const hidden = this._queueTotal - shown.length;
+        if (this._queueExpanded && hidden > 0) {
+            this._queueSection.addMenuItem(new PopupMenu.PopupMenuItem(
+                `and ${hidden} more…`, {reactive: false}));
+        }
+        if (this._queueTotal > QUEUE_PREVIEW) {
+            const toggle = new ToggleItem('', () => {
+                this._queueExpanded = !this._queueExpanded;
+                this._renderQueue();
+            });
+            toggle.setExpanded(this._queueExpanded, this._queueExpanded
+                ? 'Show fewer'
+                : `Show ${this._queueTotal - QUEUE_PREVIEW} more`);
+            this._queueSection.addMenuItem(toggle);
+        }
     }
 
     _renderRecent() {
