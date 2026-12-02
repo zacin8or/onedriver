@@ -36,6 +36,14 @@ It also fixes performance problems in onedriver itself:
   while holding the inode lock, which also blocked `stat()` on that file. Files
   opens files repeatedly to sniff their MIME type. Verified content is now
   remembered (by size, mtime and hash), and the record survives restarts.
+- Folder listings survive restarts: onedriver resumes change tracking where it
+  stopped and catches up on remote changes, instead of listing every folder
+  from the server again (a 2,000-item folder: 33 s → 0.09 s after a restart).
+  If the saved change link has expired, it falls back to listing on demand.
+- Listings request 1,000 items per page with only the fields onedriver uses
+  (about 4x faster for big folders), and opening a folder lists its subfolders
+  in parallel, since file managers count each subfolder's items before
+  showing badges.
 - Downloads stream to disk instead of buffering 10 MB chunks in memory, skip a
   metadata round trip before starting, resume after a dropped connection, and
   only time out when stalled (no data for 60 s) rather than after 60 s total.

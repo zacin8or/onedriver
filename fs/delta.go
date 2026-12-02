@@ -22,6 +22,15 @@ func (f *Filesystem) DeltaLoop(interval time.Duration) {
 		deltas := make(map[string]*graph.DriveItem)
 		for {
 			incoming, cont, err := f.pollDeltas(f.auth)
+			if err != nil && isDeltaResync(err) {
+				// the saved delta link expired (e.g. a long time offline):
+				// start over from now and list folders again on demand
+				log.Warn().Err(err).Msg("Saved change tracking expired, " +
+					"forgetting cached folder listings.")
+				f.forgetListings()
+				f.deltaLink = "/me/drive/root/delta?token=latest"
+				continue
+			}
 			if err != nil {
 				// the only thing that should be able to bring the FS out
 				// of a read-only state is a successful delta call
@@ -91,6 +100,47 @@ func (f *Filesystem) DeltaLoop(interval time.Duration) {
 			time.Sleep(2 * time.Second)
 		}
 	}
+}
+
+// isDeltaResync reports whether a delta request failed because the delta
+// link is no longer valid (HTTP 410 / resyncRequired).
+func isDeltaResync(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 410") || strings.Contains(msg, "resyncRequired")
+}
+
+// forgetListings drops every cached folder listing, in memory and on disk, so
+// folders are listed from the server again when next used.
+func (f *Filesystem) forgetListings() {
+	f.metadata.Range(func(_, v interface{}) bool {
+		inode := v.(*Inode)
+		inode.Lock()
+		if inode.children != nil {
+			inode.children = nil
+			inode.subdir = 0
+		}
+		inode.Unlock()
+		return true
+	})
+	f.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketMetadata)
+		type kv struct{ k, v []byte }
+		var updates []kv
+		b.ForEach(func(k, v []byte) error {
+			inode, err := NewInodeJSON(v)
+			if err != nil || inode.children == nil {
+				return nil
+			}
+			inode.children = nil
+			inode.subdir = 0
+			updates = append(updates, kv{append([]byte(nil), k...), inode.AsJSON()})
+			return nil
+		})
+		for _, u := range updates {
+			b.Put(u.k, u.v)
+		}
+		return nil
+	})
 }
 
 type deltaResponse struct {

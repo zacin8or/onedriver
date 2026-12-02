@@ -54,6 +54,9 @@ type Filesystem struct {
 	// thumbnail cache seeding, see thumbnails.go
 	thumbs *thumbSeeder
 
+	// id -> chan closed when an in-flight folder listing finishes
+	listing sync.Map
+
 	// id -> *lazyContent for files opened without downloading, see
 	// lazy_content.go
 	lazy sync.Map
@@ -164,6 +167,33 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 			log.Fatal().Err(err).Msg("Could not fetch root item of filesystem!")
 		}
 	}
+	// Online start: reuse the folder listings saved last session when change
+	// tracking can resume where it stopped (the saved delta link). The first
+	// delta fetch then catches up on everything that changed meanwhile, so
+	// folders don't all have to be listed again from the server.
+	resumed := false
+	if !fs.IsOffline() {
+		var link string
+		fs.db.View(func(tx *bolt.Tx) error {
+			if l := tx.Bucket(bucketDelta).Get([]byte("deltaLink")); l != nil {
+				link = string(l)
+			}
+			return nil
+		})
+		if saved := fs.GetID(root.ID()); link != "" && saved != nil {
+			saved.RLock()
+			children, subdir := saved.children, saved.subdir
+			saved.RUnlock()
+			if children != nil {
+				root.children = children
+				root.subdir = subdir
+				fs.deltaLink = link
+				resumed = true
+				log.Info().Msg("Resuming from saved folder listings, catching up on remote changes.")
+			}
+		}
+	}
+
 	// root inode is inode 1
 	fs.root = root.ID()
 	fs.InsertID(fs.root, root)
@@ -192,9 +222,11 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 			}
 		}
 
-		// using token=latest because we don't care about existing items - they'll
-		// be downloaded on-demand by the cache
-		fs.deltaLink = "/me/drive/root/delta?token=latest"
+		if !resumed {
+			// using token=latest because we don't care about existing items -
+			// they'll be downloaded on-demand by the cache
+			fs.deltaLink = "/me/drive/root/delta?token=latest"
+		}
 	}
 
 	// deltaloop is started manually
@@ -418,7 +450,24 @@ func (f *Filesystem) GetChildrenID(id string, auth *graph.Auth) (map[string]*Ino
 	}
 	inode.RUnlock()
 
-	// We haven't fetched the children for this item yet, get them from the server.
+	// We haven't fetched the children for this item yet, get them from the
+	// server. Only one listing per folder at a time: concurrent callers (a
+	// file manager and the subfolder prefetcher) wait for it.
+	done := make(chan struct{})
+	if v, busy := f.listing.LoadOrStore(id, done); busy {
+		<-v.(chan struct{})
+		inode.RLock()
+		listed := inode.children != nil
+		inode.RUnlock()
+		if listed {
+			return f.GetChildrenID(id, auth)
+		}
+	} else {
+		defer func() {
+			f.listing.Delete(id)
+			close(done)
+		}()
+	}
 	fetched, err := graph.GetItemChildren(id, auth)
 	if err != nil {
 		if graph.IsOffline(err) {

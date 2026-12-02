@@ -233,6 +233,7 @@ func (f *Filesystem) prefetchSubfolders(children map[string]*Inode) {
 			continue
 		}
 		id := child.ID()
+		log.Debug().Str("path", child.Path()).Msg("Listing subfolder in the background.")
 		go func() {
 			listSem <- struct{}{}
 			defer func() { <-listSem }()
@@ -299,4 +300,62 @@ func (f *Filesystem) loadDownloadURLs(dirID string) {
 	for id, u := range urls {
 		downloadURLs.Store(id, cachedURL{u, now})
 	}
+}
+
+// File managers count the items of every subfolder of the folder they show,
+// one listing after another. Opening a folder therefore lists its unlisted
+// subfolders in parallel right away. Counting itself opens each subfolder,
+// which must not cascade down the tree: a folder opened right after its
+// parent is only treated as navigated into if none of its siblings were
+// opened around the same time (counting opens siblings in a burst).
+const (
+	countWindow = 10 * time.Second
+	burstWindow = time.Second
+)
+
+var (
+	openDirM    sync.Mutex
+	openDirSeen = map[string]time.Time{}
+)
+
+func (f *Filesystem) prefetchSubfoldersOnOpen(dir *Inode, children map[string]*Inode) {
+	id, parent := dir.ID(), dir.ParentID()
+	now := time.Now()
+	openDirM.Lock()
+	parentOpened := openDirSeen[parent]
+	openDirSeen[id] = now
+	if len(openDirSeen) > 10000 {
+		for k, t := range openDirSeen {
+			if now.Sub(t) > countWindow {
+				delete(openDirSeen, k)
+			}
+		}
+	}
+	openDirM.Unlock()
+	if now.Sub(parentOpened) >= countWindow {
+		f.prefetchSubfolders(children)
+		return
+	}
+	// opened soon after its parent: navigation or counting? decide once the
+	// burst (if any) has happened
+	time.AfterFunc(burstWindow, func() {
+		p := f.GetID(parent)
+		if p == nil {
+			return
+		}
+		p.RLock()
+		siblings := append([]string(nil), p.children...)
+		p.RUnlock()
+		openDirM.Lock()
+		defer openDirM.Unlock()
+		for _, sib := range siblings {
+			if sib == id {
+				continue
+			}
+			if t, ok := openDirSeen[sib]; ok && t.Sub(now) < burstWindow && now.Sub(t) < burstWindow {
+				return // siblings opened together: being counted
+			}
+		}
+		go f.prefetchSubfolders(children)
+	})
 }
