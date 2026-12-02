@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jstaf/onedriver/fs/graph"
 	"github.com/rs/zerolog/log"
 )
 
@@ -24,21 +25,21 @@ const (
 	headPrefetchMax     = 200 // files per folder
 )
 
+// headSem bounds head fetches across all folders.
+var headSem = make(chan struct{}, headPrefetchWorkers)
+
 var (
 	sniffOnce sync.Once
 	// extension (lowercase, with dot) -> GIO can tell the type from the name
 	certainExt map[string]bool
 )
 
-// loadMimeGlobs reads shared-mime-info glob files the way GIO does, keeping
-// "*.ext" globs. An extension is certain when exactly one type has the
-// highest weight for it.
+// loadMimeGlobs reads shared-mime-info glob files, keeping "*.ext" globs.
+// Like GIO (xdgmime), a name is only certain when exactly one type matches
+// it; weights don't matter (*.png matches image/png and image/apng, so GIO
+// sniffs every PNG).
 func loadMimeGlobs() {
-	type match struct {
-		weight int
-		types  map[string]bool
-	}
-	best := map[string]*match{}
+	types := map[string]map[string]bool{}
 
 	dirs := []string{}
 	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
@@ -67,8 +68,7 @@ func loadMimeGlobs() {
 			if len(parts) < 3 {
 				continue
 			}
-			weight, err := strconv.Atoi(parts[0])
-			if err != nil {
+			if _, err := strconv.Atoi(parts[0]); err != nil {
 				continue
 			}
 			glob := parts[2]
@@ -76,20 +76,17 @@ func loadMimeGlobs() {
 				continue
 			}
 			ext := strings.ToLower(glob[1:])
-			m := best[ext]
-			switch {
-			case m == nil || weight > m.weight:
-				best[ext] = &match{weight, map[string]bool{parts[1]: true}}
-			case weight == m.weight:
-				m.types[parts[1]] = true
+			if types[ext] == nil {
+				types[ext] = map[string]bool{}
 			}
+			types[ext][parts[1]] = true
 		}
 		fd.Close()
 	}
 
-	certainExt = make(map[string]bool, len(best))
-	for ext, m := range best {
-		certainExt[ext] = len(m.types) == 1
+	certainExt = make(map[string]bool, len(types))
+	for ext, t := range types {
+		certainExt[ext] = len(t) == 1
 	}
 	log.Debug().Int("extensions", len(certainExt)).Msg("Loaded MIME globs for sniff prefetching.")
 }
@@ -117,7 +114,7 @@ func remoteHashOf(inode *Inode) string {
 // prefetchHeadsAsync fetches the first block of cloud-only files in a folder
 // that GIO will sniff.
 func (f *Filesystem) prefetchHeadsAsync(children map[string]*Inode) {
-	if f.IsOffline() {
+	if f.IsOffline() || graph.Throttled() {
 		return
 	}
 	var jobs []*Inode
@@ -134,20 +131,14 @@ func (f *Filesystem) prefetchHeadsAsync(children map[string]*Inode) {
 	if len(jobs) == 0 {
 		return
 	}
-	go func() {
-		sem := make(chan struct{}, headPrefetchWorkers)
-		var wg sync.WaitGroup
-		for _, inode := range jobs {
-			inode := inode
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer func() { <-sem; wg.Done() }()
-				f.prefetchHead(inode)
-			}()
-		}
-		wg.Wait()
-	}()
+	for _, inode := range jobs {
+		inode := inode
+		go func() {
+			headSem <- struct{}{}
+			defer func() { <-headSem }()
+			f.prefetchHead(inode)
+		}()
+	}
 }
 
 func (f *Filesystem) prefetchHead(inode *Inode) {
@@ -164,10 +155,81 @@ func (f *Filesystem) prefetchHead(inode *Inode) {
 	if loaded && (lz.version != version || lz.size != size) {
 		return // stale entry; Open will replace it
 	}
-	if _, ok := lz.blocks[0]; ok {
+	if _, ok := lz.blocks[0]; ok || graph.Throttled() {
 		return
 	}
 	if _, err := f.lazyFetch(id, lz, 0, 0); err != nil {
 		log.Debug().Err(err).Str("id", id).Msg("Head prefetch failed.")
+	}
+}
+
+// folderViewSeen debounces folderViewed per folder.
+var (
+	folderViewM    sync.Mutex
+	folderViewSeen = map[string]time.Time{}
+)
+
+const folderViewDebounce = time.Minute
+
+// FolderViewed is called when a folder is shown in a file manager (not
+// merely listed: file managers list every subfolder to count its items). It
+// prefetches the heads of files GIO will sniff and seeds thumbnails.
+func (f *Filesystem) FolderViewed(dirID string) {
+	folderViewM.Lock()
+	if time.Since(folderViewSeen[dirID]) < folderViewDebounce {
+		folderViewM.Unlock()
+		return
+	}
+	folderViewSeen[dirID] = time.Now()
+	folderViewM.Unlock()
+
+	dir := f.GetID(dirID)
+	if dir == nil || !dir.IsDir() {
+		return
+	}
+	go func() {
+		children, err := f.GetChildrenID(dirID, f.auth)
+		if err != nil {
+			return
+		}
+		f.prefetchHeadsAsync(children)
+		f.prefetchSubfolders(children)
+		f.seedDirAsync(dir)
+	}()
+}
+
+// listSem bounds parallel folder listings started by prefetchSubfolders.
+var listSem = make(chan struct{}, 6)
+
+// prefetchSubfolders lists subfolders that haven't been listed yet, in
+// parallel. File managers count each subfolder's items (one listing each,
+// done one after another) before showing it properly.
+func (f *Filesystem) prefetchSubfolders(children map[string]*Inode) {
+	if f.IsOffline() || graph.Throttled() {
+		return
+	}
+	for _, child := range children {
+		if !child.IsDir() {
+			continue
+		}
+		child.RLock()
+		listed := child.children != nil
+		child.RUnlock()
+		if listed {
+			continue
+		}
+		id := child.ID()
+		go func() {
+			listSem <- struct{}{}
+			defer func() { <-listSem }()
+			f.GetChildrenID(id, f.auth)
+		}()
+	}
+}
+
+// FolderViewedPath is FolderViewed for a mount-relative path.
+func (f *Filesystem) FolderViewedPath(path string) {
+	if dir := f.GetCachedPath(path); dir != nil {
+		f.FolderViewed(dir.ID())
 	}
 }

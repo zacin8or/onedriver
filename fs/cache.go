@@ -132,7 +132,11 @@ func NewFilesystem(auth *graph.Auth, cacheDir string) *Filesystem {
 	rootItem, err := graph.GetItem("root", auth)
 	root := NewInodeDriveItem(rootItem)
 	if err != nil {
-		if graph.IsOffline(err) {
+		if graph.IsThrottled(err) {
+			log.Warn().Err(err).Msg("OneDrive is throttling requests, " +
+				"starting from the local cache until it allows them again.")
+		}
+		if graph.IsOffline(err) || graph.IsThrottled(err) {
 			// no network, load from db if possible and go to read-only state
 			fs.Lock()
 			fs.offline = true

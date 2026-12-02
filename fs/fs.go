@@ -248,8 +248,6 @@ func (f *Filesystem) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.
 	f.opendirs[in.NodeId] = entries
 	f.opendirsM.Unlock()
 
-	f.prefetchHeadsAsync(children)
-	f.seedDirAsync(dir)
 	return fuse.OK
 }
 

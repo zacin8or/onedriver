@@ -116,6 +116,9 @@ func GetPreauthenticated(rawURL string, limit int64) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		if noteThrottle(resp) {
+			return nil, fmt.Errorf("%w: HTTP %d", ErrThrottled, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))

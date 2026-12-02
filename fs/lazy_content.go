@@ -96,6 +96,11 @@ func (f *Filesystem) lazyRead(inode *Inode, in *fuse.ReadIn, cancel <-chan struc
 	lz := v.(*lazyContent)
 
 	log.Trace().Str("id", id).Uint64("offset", in.Offset).Uint32("size", in.Size).Msg("Lazy read.")
+	if in.Offset == 0 {
+		// content sniffing happens when a folder is displayed: get the
+		// rest of the folder's heads and thumbnails going in parallel
+		f.FolderViewed(inode.ParentID())
+	}
 	lz.mu.Lock()
 	lz.used = time.Now()
 	off, n := in.Offset, uint64(in.Size)

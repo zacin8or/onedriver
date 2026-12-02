@@ -52,6 +52,9 @@ func GetItemContentStreamContext(ctx context.Context, id string, auth *Auth,
 			return n, ctx.Err()
 		}
 		var hErr httpStatusError
+		if IsThrottled(err) {
+			return n, err
+		}
 		if attempt+1 >= downloadAttempts || (errors.As(err, &hErr) && hErr.code < 500 && hErr.code != 401) {
 			return n, err
 		}
@@ -91,6 +94,9 @@ func streamContent(parent context.Context, id string, auth *Auth, offset uint64,
 	defer response.Body.Close()
 
 	if response.StatusCode >= 400 {
+		if noteThrottle(response) {
+			return 0, fmt.Errorf("%w: HTTP %d", ErrThrottled, response.StatusCode)
+		}
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 		var gErr graphError
 		json.Unmarshal(body, &gErr)

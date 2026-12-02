@@ -46,12 +46,10 @@ var thumbSizes = []struct {
 	{"x-large", 512, "c512x512"},
 }
 
+// graphThumbSizes is what's requested from OneDrive: only the largest; the
+// smaller sizes are scaled locally (a third of the requests).
 func graphThumbSizes() []string {
-	out := make([]string, len(thumbSizes))
-	for i, s := range thumbSizes {
-		out[i] = s.graph
-	}
-	return out
+	return []string{thumbSizes[len(thumbSizes)-1].graph}
 }
 
 const (
@@ -59,6 +57,9 @@ const (
 	thumbSyncTimeout = 15 * time.Second
 	thumbMaxBytes    = 8 << 20
 )
+
+// thumbSem bounds thumbnail work across all folders.
+var thumbSem = make(chan struct{}, thumbWorkers)
 
 type thumbSeeder struct {
 	mu       sync.Mutex
@@ -267,6 +268,9 @@ func (f *Filesystem) seedDirAsync(dir *Inode) {
 }
 
 func (f *Filesystem) seedDir(dirID string, s DesktopSettings) {
+	if graph.Throttled() {
+		return
+	}
 	children, err := f.GetChildrenID(dirID, f.auth)
 	if err != nil {
 		return
@@ -365,7 +369,12 @@ func (f *Filesystem) seedOne(job thumbJob, urls graph.ThumbnailURLs) error {
 	if f.hasThumbnail(job) {
 		return nil
 	}
+	if graph.Throttled() && !job.local {
+		return graph.ErrThrottled
+	}
+	thumbSem <- struct{}{}
 	err := f.produceThumb(job, urls)
+	<-thumbSem
 	if err != nil {
 		f.markNoThumb(job)
 		log.Debug().Err(err).Str("path", job.path).Msg("No thumbnail.")
@@ -403,47 +412,22 @@ func (f *Filesystem) produceThumb(job thumbJob, urls graph.ThumbnailURLs) error 
 			return errNoPreview
 		}
 	}
-	var (
-		wg    sync.WaitGroup
-		mu    sync.Mutex
-		wrote bool
-		first error
-	)
-	for _, size := range thumbSizes {
-		u := urls[size.graph]
-		if u == "" {
-			continue
-		}
-		size := size
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := func() error {
-				data, err := graph.GetPreauthenticated(u, thumbMaxBytes)
-				if err != nil {
-					return err
-				}
-				img, _, err := image.Decode(bytes.NewReader(data))
-				if err != nil {
-					return err
-				}
-				return f.writeThumb(job, size.dir, scaleToFit(img, size.px))
-			}()
-			mu.Lock()
-			if err == nil {
-				wrote = true
-			} else if first == nil {
-				first = err
-			}
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	if first != nil {
-		return first
-	}
-	if !wrote {
+	u := urls[graphThumbSizes()[0]]
+	if u == "" {
 		return errNoPreview
+	}
+	data, err := graph.GetPreauthenticated(u, thumbMaxBytes)
+	if err != nil {
+		return err
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	for _, size := range thumbSizes {
+		if err := f.writeThumb(job, size.dir, scaleToFit(img, size.px)); err != nil {
+			return err
+		}
 	}
 	log.Debug().Str("path", job.path).Msg("Wrote OneDrive thumbnail.")
 	return nil
@@ -523,6 +507,7 @@ func isThumbnailer(tid uint32) bool {
 // downloaded: write the thumbnail ourselves (bounded wait), and tell the
 // caller to fail instead of downloading.
 func (f *Filesystem) serveThumbnailerOpen(inode *Inode) {
+	f.FolderViewed(inode.ParentID())
 	job := f.newThumbJob(inode)
 	f.thumbs.mu.Lock()
 	noneAt, known := f.thumbs.none[job.id]

@@ -94,6 +94,10 @@ func Request(resource string, auth *Auth, method string, content io.Reader, head
 		// something was wrong with the request
 		var err graphError
 		json.Unmarshal(body, &err)
+		if noteThrottle(response) {
+			return nil, fmt.Errorf("%w: HTTP %d - %s: %s", ErrThrottled,
+				response.StatusCode, err.Error.Code, err.Error.Message)
+		}
 		return nil, fmt.Errorf("HTTP %d - %s: %s",
 			response.StatusCode, err.Error.Code, err.Error.Message)
 	}

@@ -72,6 +72,7 @@ func (s *syncService) GetChildrenStatus(dir string) ([]string, []string, *dbus.E
 	if !ok {
 		return nil, nil, nil
 	}
+	s.fs.FolderViewedPath(r) // the Files extension asks when it shows a folder
 	m, ok := s.fs.ChildrenStatus(r)
 	if !ok {
 		return []string{}, []string{}, nil

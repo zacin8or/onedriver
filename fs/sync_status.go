@@ -770,6 +770,10 @@ func (f *Filesystem) queueWorker() {
 		if f.IsOffline() {
 			f.clearQueue()
 		}
+		if wait := graph.ThrottleRemaining(); wait > 0 {
+			time.Sleep(wait)
+			continue
+		}
 		item, ok := f.popQueue()
 		if !ok {
 			select {
@@ -788,7 +792,7 @@ func (f *Filesystem) queueWorker() {
 
 // enqueuePinned walks every pinned item and queues files not yet downloaded.
 func (f *Filesystem) enqueuePinned() {
-	if f.IsOffline() {
+	if f.IsOffline() || graph.Throttled() {
 		return
 	}
 	f.sync.mu.Lock()
