@@ -523,5 +523,33 @@ func (f *Filesystem) serveThumbnailerOpen(inode *Inode) {
 	select {
 	case <-done:
 	case <-time.After(thumbSyncTimeout):
+		return
+	}
+	if f.hasThumbnail(job) {
+		go f.nudgeFileManager(job)
+	}
+}
+
+// nudgeFileManager makes file managers pick up a thumbnail that was written
+// after their thumbnailer had already been turned away. The thumbnail
+// factory records the failure once the thumbnailer exits; after that, the
+// failure record is removed and the file's attributes are "changed" (chmod
+// to the same mode, which onedriver treats as a no-op) so inotify tells the
+// file manager to reload the file, and it finds the cached thumbnail.
+func (f *Filesystem) nudgeFileManager(job thumbJob) {
+	time.Sleep(2 * time.Second)
+	cache := thumbCacheDir()
+	for _, uri := range f.thumbURIs(job.path) {
+		os.Remove(filepath.Join(cache, "fail", "gnome-thumbnail-factory", thumbName(uri)))
+	}
+	f.thumbs.mu.Lock()
+	roots := f.thumbs.roots
+	f.thumbs.mu.Unlock()
+	if len(roots) == 0 {
+		return
+	}
+	abs := roots[0] + "/" + strings.TrimPrefix(job.path, "/")
+	if st, err := os.Stat(abs); err == nil {
+		os.Chmod(abs, st.Mode().Perm())
 	}
 }
