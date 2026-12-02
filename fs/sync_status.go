@@ -734,11 +734,11 @@ type queuedItem struct {
 func (f *Filesystem) pinLoop() {
 	go f.queueWorker()
 	for {
+		f.enqueuePinned()
 		select {
 		case <-f.sync.kick:
 		case <-time.After(f.Settings().pinInterval()):
 		}
-		f.enqueuePinned()
 	}
 }
 
