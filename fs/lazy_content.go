@@ -14,6 +14,7 @@ package fs
 
 import (
 	"errors"
+	"io"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +28,9 @@ const (
 	lazyBlockSize   = 128 << 10 // FUSE readahead size, so one sniff = one request
 	lazyRangeBudget = 1 << 20   // ranged bytes per file before a full download
 	lazyIdle        = 10 * time.Minute
+	// a program still reading straight through at this offset gets the
+	// whole file downloaded (below it, reads could be a header check)
+	lazySequentialFrom = 512 << 10
 )
 
 type lazyContent struct {
@@ -35,7 +39,9 @@ type lazyContent struct {
 	size    uint64
 	blocks  map[uint64][]byte // block index -> data
 	ranged  uint64            // bytes fetched by range so far
-	lastEnd uint64            // end offset of the previous read
+	dl      chan struct{}     // closed when a full download finishes
+	dlErr   error
+	lastEnd uint64 // end offset of the previous read
 	used    time.Time
 }
 
@@ -120,7 +126,7 @@ func (f *Filesystem) lazyRead(inode *Inode, in *fuse.ReadIn, cancel <-chan struc
 	}
 	// a read continuing where the last one ended, past the first block, means
 	// the program is reading the file through: download it all right away
-	sequential := missing > 0 && off >= lazyBlockSize && off == lz.lastEnd
+	sequential := missing > 0 && off >= lazySequentialFrom && off == lz.lastEnd
 	lz.lastEnd = off + n
 	if !sequential && lz.ranged+missing*lazyBlockSize <= lazyRangeBudget && !f.IsOffline() {
 		t0 := time.Now()
@@ -145,26 +151,86 @@ func (f *Filesystem) lazyRead(inode *Inode, in *fuse.ReadIn, cancel <-chan struc
 	}
 	lz.mu.Unlock()
 
-	// the program is reading the file for real: download all of it
-	path := inode.Path() // before locking: Path() takes the read lock
-	inode.Lock()
-	defer inode.Unlock()
-	if _, still := f.lazy.Load(id); !still {
-		return nil, fuse.OK, false // someone else finished the download
+	// the program is reading the file for real: download all of it. The
+	// inode lock is not held while downloading, so stat() and friends on the
+	// file stay responsive (a file manager's UI thread may be doing those).
+	path := inode.Path()
+	lz.mu.Lock()
+	if lz.dl == nil {
+		lz.dl = make(chan struct{})
+		lz.mu.Unlock()
+		log.Info().Str("path", path).Msg("Program is reading the whole file, downloading it.")
+		lz.dlErr = f.lazyDownload(inode, path, in.Caller.Pid, cancel)
+		close(lz.dl)
+	} else {
+		ch := lz.dl
+		lz.mu.Unlock()
+		<-ch
 	}
-	fd, err := f.content.Open(id)
-	if err != nil {
-		return fuse.ReadResultData(nil), fuse.EIO, true
-	}
-	log.Info().Str("path", path).Msg("Program is reading the whole file, downloading it.")
-	if err := f.downloadLocked(inode, path, fd, in.Caller.Pid, cancel); err != nil {
+	if err := lz.dlErr; err != nil {
 		if errors.Is(err, errCancelledByUser) {
 			return fuse.ReadResultData(nil), fuse.Status(syscall.ECANCELED), true
 		}
 		log.Error().Err(err).Str("path", path).Msg("Failed to fetch remote content.")
 		return fuse.ReadResultData(nil), fuse.EREMOTEIO, true
 	}
+	fd, err := f.content.Open(id)
+	if err != nil {
+		return fuse.ReadResultData(nil), fuse.EIO, true
+	}
 	return fuse.ReadResultFd(fd.Fd(), int64(in.Offset), int(in.Size)), fuse.OK, true
+}
+
+// lazyDownload downloads a file's content to a temporary file without
+// holding the inode lock, then swaps it in under the lock.
+func (f *Filesystem) lazyDownload(inode *Inode, path string, pid uint32, cancel <-chan struct{}) error {
+	inode.RLock()
+	id := inode.DriveItem.ID
+	size := inode.DriveItem.Size
+	var remoteHash string
+	if inode.DriveItem.File != nil {
+		remoteHash = inode.DriveItem.File.Hashes.QuickXorHash
+	}
+	inode.RUnlock()
+
+	tempID := "lazy-" + id
+	temp, err := f.content.Open(tempID)
+	if err != nil {
+		return err
+	}
+	defer f.content.Delete(tempID)
+
+	d, dlCtx := f.startDownload(id, path, pid, true, cancel)
+	n, err := graph.GetItemContentStreamContext(dlCtx, id, f.auth, temp, size, d.progress)
+	if err == nil {
+		hash := graph.QuickXORHashStream(temp)
+		inode.RLock()
+		ok := inode.VerifyChecksum(hash)
+		inode.RUnlock()
+		if !ok {
+			err = errors.New("checksum mismatch")
+		}
+	}
+	if err = f.finishDownload(d, err); err != nil {
+		return err
+	}
+
+	inode.Lock()
+	defer inode.Unlock()
+	fd, err := f.content.Open(id)
+	if err != nil {
+		return err
+	}
+	temp.Seek(0, 0)
+	fd.Seek(0, 0)
+	fd.Truncate(0)
+	if _, err := io.Copy(fd, temp); err != nil {
+		return err
+	}
+	inode.DriveItem.Size = n
+	f.markVerified(id, fd, remoteHash)
+	f.lazyDone(id)
+	return nil
 }
 
 // lazyFetch returns blocks first..last concatenated, fetching missing runs of
