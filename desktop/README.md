@@ -3,14 +3,23 @@
 This fork adds OneDrive-for-Windows-style integration to onedriver on GNOME.
 
 - **Sync status badges** in Files (Nautilus): online only, downloaded, always
-  kept on this device, syncing, error. Folders show the combined status of the
+  kept on this device, waiting to download, syncing, error. Folders show the combined status of the
   contents onedriver knows about.
 - **Right-click actions:** *Always Keep on This Device* (downloads now, and
   keeps new files in that folder downloaded), *Stop Keeping on This Device*,
   *Free Up Space*.
 - **Top-bar indicator** (GNOME Shell extension): what's syncing (live, with
-  progress bars), recent activity and errors. Click an entry to show it in
-  Files.
+  progress bars), files waiting to download (three shown, the rest behind
+  *Show more*), recent activity and errors, in a scrollable menu. Click an
+  entry to show it in Files.
+- **Thumbnails without downloads:** folders get OneDrive's own thumbnails
+  written into GNOME's thumbnail cache, and thumbnail tools are stopped from
+  downloading whole files. Clip Studio (`.clip`) and Blender (`.blend`) files
+  show the preview saved inside them; for files not on this device only the
+  part holding it is downloaded (the last few MB of a `.clip`, the first
+  256 KB of a `.blend`).
+- **Settings window** (top-bar menu → *Settings*): thumbnail behaviour, how
+  often kept folders are checked, and the download card.
 - **Download card:** when a program opens a file that isn't downloaded yet and
   the download takes more than half a second, a small card appears under the
   top bar with the program, progress, time left and a Cancel button. Cancelling
@@ -67,12 +76,17 @@ are absolute and under the mountpoint.
 | `Pin(s path)` / `Unpin(s path)` | | pins persist in onedriver's database |
 | `FreeSpace(s path)` | `→ t bytes` | skips open files and files with pending uploads |
 | `GetActivity()` | `→ (b online, a(sssx) active, a(sssx) recent)` | entries are (path, kind, detail, unix time) |
-| `GetTransfers()` | `→ a(sssutttb)` | in-flight transfers: (path, kind, program, pid, bytes done, bytes total, elapsed ms, foreground). foreground means a program is blocked opening the file. Upload byte counts aren't tracked |
+| `GetTransfers()` | `→ (a(sssutttb), u queued)` | in-flight transfers: (path, kind, program, pid, bytes done, bytes total, elapsed ms, foreground), then up to 500 queued downloads (kind `queued`), plus the full queue length. foreground means a program is blocked opening the file. Upload byte counts aren't tracked |
 | `CancelTransfer(s path)` | `→ b` | cancels a download |
 | `StatusChanged(as paths)` | signal | changed paths plus their ancestors, at most twice a second |
-| `TransfersChanged()` | signal | a transfer started or finished (sent immediately; poll `GetTransfers` for progress) |
+| `TransfersChanged()` | signal | a transfer started or finished, or the queue changed (sent immediately; poll `GetTransfers` for progress) |
+| `GetSettings()` | `→ a{sv}` | `cloudThumbnails` b, `blockThumbnailers` b, `embeddedPreviews` b, `pinCheckMinutes` i |
+| `SetSetting(s key, v value)` | | saved in onedriver's database |
+| `SettingsChanged(a{sv})` | signal | after `SetSetting` |
 
-Go side: `fs/sync_status.go` (status, pins, activity), `fs/content_verify.go`,
+Go side: `fs/sync_status.go` (status, pins, queue, activity),
+`fs/thumbnails.go` and `fs/thumbs_embedded.go` (thumbnail cache seeding),
+`fs/desktop_settings.go`, `fs/content_verify.go`,
 `fs/drive_cache.go`, `cmd/onedriver/dbus.go`.
 
 ## Notes
@@ -87,6 +101,14 @@ Go side: `fs/sync_status.go` (status, pins, activity), `fs/content_verify.go`,
   changes arrive through `StatusChanged` and are fetched in the background. The async
   `update_file_info_full` handoff didn't work reliably through nautilus-python
   and stalled Files' per-directory extension queue.
+- Thumbnails: when a folder is listed, onedriver writes PNGs into
+  `~/.cache/thumbnails/{normal,large,x-large}` in the freedesktop format, for
+  both `/home/...` and `/var/home/...` spellings of the path. A thumbnail tool
+  that opens a file that isn't downloaded anyway (detected by process name,
+  or by being sandboxed by bwrap under Files) waits for onedriver's
+  thumbnail, then gets an I/O error instead of the file. Downloaded files are
+  left to the normal thumbnail tools, except `.clip`/`.blend`, which GNOME
+  has none for.
 - onedriver downloads a whole file whenever anything opens it. Anything that
   reads file contents (indexers, thumbnailers, MIME sniffing of files with
   unknown extensions) will download those files. onedriver's debug log now
