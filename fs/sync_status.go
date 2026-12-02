@@ -672,28 +672,7 @@ func (f *Filesystem) FreeSpace(path string) (uint64, error) {
 
 	var freed uint64
 	f.forEachItem(inode, func(i *Inode) {
-		if i.IsDir() {
-			return
-		}
-		id := i.ID()
-		f.sync.mu.Lock()
-		_, uploading := f.sync.uploads[id]
-		_, downloading := f.sync.downloads[id]
-		f.sync.mu.Unlock()
-		if isLocalID(id) || uploading || downloading || i.HasChanges() {
-			return
-		}
-		i.Lock()
-		if !f.content.IsOpen(id) {
-			if st, err := os.Stat(f.content.contentPath(id)); err == nil {
-				if os.Remove(f.content.contentPath(id)) == nil {
-					freed += uint64(st.Size())
-					f.forgetVerified(id)
-				}
-			}
-		}
-		i.Unlock()
-		f.markChanged(id)
+		freed += f.freeFile(i)
 	})
 	f.addActivity(Activity{ID: inode.ID(), Path: inode.Path(), Kind: "freed"})
 	log.Info().Str("path", path).Uint64("bytes", freed).Msg("Freed up space.")

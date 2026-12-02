@@ -232,6 +232,28 @@ func (s *syncService) SetSetting(key string, value dbus.Variant) *dbus.Error {
 	return nil
 }
 
+// GetCacheUsage returns (downloaded bytes, downloaded files, kept bytes,
+// kept files, thumbnail bytes, thumbnail files).
+func (s *syncService) GetCacheUsage() (uint64, uint64, uint64, uint64, uint64, uint64, *dbus.Error) {
+	u := s.fs.CacheUsage()
+	return u.Downloaded, u.DownloadedFiles, u.Kept, u.KeptFiles, u.Thumbnails, u.ThumbnailFiles, nil
+}
+
+// ClearCache clears "downloads" (all but kept files), "thumbnails" or
+// "listings". Returns bytes freed.
+func (s *syncService) ClearCache(what string) (uint64, *dbus.Error) {
+	switch what {
+	case "downloads":
+		return s.fs.ClearDownloads(), nil
+	case "thumbnails":
+		return s.fs.ClearThumbnails(), nil
+	case "listings":
+		s.fs.ClearListings()
+		return 0, nil
+	}
+	return 0, dbus.MakeFailedError(dbusErr("unknown cache: " + what))
+}
+
 func (s *syncService) conn() *dbus.Conn {
 	s.connM.Lock()
 	defer s.connM.Unlock()

@@ -74,6 +74,82 @@ export default class OneDriverPreferences extends ExtensionPreferences {
         page.add(groups.thumbs);
         page.add(groups.sync);
 
+        // storage: cache usage and clearing
+        const storage = new Adw.PreferencesGroup({
+            title: 'Storage',
+            description: 'Space onedriver uses on this device. Cleared items are fetched again from OneDrive when needed.',
+        });
+        const storageRows = {};
+        const addStorageRow = (key, title, button, confirm) => {
+            const row = new Adw.ActionRow({title, subtitle: 'Calculating\u2026'});
+            const btn = new Gtk.Button({label: button, valign: Gtk.Align.CENTER});
+            if (confirm)
+                btn.add_css_class('destructive-action');
+            btn.connect('clicked', () => {
+                if (!confirm) {
+                    clearCache(key, btn);
+                    return;
+                }
+                const dialog = new Adw.AlertDialog({heading: confirm.heading, body: confirm.body});
+                dialog.add_response('cancel', 'Cancel');
+                dialog.add_response('clear', button);
+                dialog.set_response_appearance('clear', Adw.ResponseAppearance.DESTRUCTIVE);
+                dialog.set_default_response('cancel');
+                dialog.choose(window, null, (d, res) => {
+                    if (d.choose_finish(res) === 'clear')
+                        clearCache(key, btn);
+                });
+            });
+            row.add_suffix(btn);
+            storage.add(row);
+            storageRows[key] = row;
+        };
+        addStorageRow('downloads', 'Downloaded files', 'Free Up Space', {
+            heading: 'Free up space?',
+            body: 'Downloaded files are removed from this device and stay in OneDrive. ' +
+                'Files in folders set to \u201cAlways Keep on This Device\u201d, files that are open, ' +
+                'and files with changes not yet uploaded are kept.',
+        });
+        addStorageRow('thumbnails', 'Thumbnails', 'Clear', null);
+        addStorageRow('listings', 'Folder listings', 'Refresh', null);
+        storageRows.listings.subtitle = 'Lists every folder from OneDrive again the next time it\u2019s opened';
+        page.add(storage);
+
+        const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+        const refreshUsage = () => {
+            bus.call(BUS_NAME, OBJ_PATH, IFACE, 'GetCacheUsage', null, null,
+                Gio.DBusCallFlags.NO_AUTO_START, 30000, null, (b, res) => {
+                    let u;
+                    try {
+                        u = b.call_finish(res).deepUnpack().map(Number);
+                    } catch (e) {
+                        return;
+                    }
+                    const [down, downN, kept, keptN, thumbs, thumbsN] = u;
+                    storageRows.downloads.subtitle = `${GLib.format_size(down)} in ${plural(downN, 'file')}` +
+                        (keptN ? ` \u00b7 ${GLib.format_size(kept)} kept on this device` : '');
+                    storageRows.thumbnails.subtitle = `${GLib.format_size(thumbs)} in ${plural(thumbsN, 'image')}`;
+                });
+        };
+        const clearCache = (key, btn) => {
+            btn.sensitive = false;
+            bus.call(BUS_NAME, OBJ_PATH, IFACE, 'ClearCache', new GLib.Variant('(s)', [key]), null,
+                Gio.DBusCallFlags.NO_AUTO_START, -1, null, (b, res) => {
+                    btn.sensitive = true;
+                    let title;
+                    try {
+                        const [freed] = b.call_finish(res).deepUnpack();
+                        title = key === 'listings'
+                            ? 'Folder listings will be refreshed'
+                            : `Freed ${GLib.format_size(Number(freed))}`;
+                    } catch (e) {
+                        title = 'Couldn\u2019t clear the cache';
+                    }
+                    window.add_toast(new Adw.Toast({title}));
+                    refreshUsage();
+                });
+        };
+
         const setDaemon = (key, variant) => {
             if (updating)
                 return;
@@ -144,6 +220,9 @@ export default class OneDriverPreferences extends ExtensionPreferences {
             statusGroup.visible = !running;
             groups.thumbs.sensitive = running;
             groups.sync.sensitive = running;
+            storage.sensitive = running;
+            if (running)
+                refreshUsage();
         };
         setRunning(false);
 

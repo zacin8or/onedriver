@@ -19,7 +19,10 @@ This fork adds OneDrive-for-Windows-style integration to onedriver on GNOME.
   part holding it is downloaded (the last few MB of a `.clip`, the first
   256 KB of a `.blend`).
 - **Settings window** (top-bar menu → *Settings*): thumbnail behaviour, how
-  often kept folders are checked, and the download card.
+  often kept folders are checked, the download card, and storage: space used
+  by downloaded files and thumbnails, with *Free Up Space* (everything except
+  kept, open or unsynced files), *Clear* thumbnails and *Refresh* folder
+  listings.
 - **Download card:** when a program opens a file that isn't downloaded yet and
   the download takes more than half a second, a small card appears under the
   top bar with the program, progress, time left and a Cancel button. Cancelling
@@ -91,6 +94,8 @@ are absolute and under the mountpoint.
 | `GetSettings()` | `→ a{sv}` | `cloudThumbnails` b, `blockThumbnailers` b, `embeddedPreviews` b, `pinCheckMinutes` i |
 | `SetSetting(s key, v value)` | | saved in onedriver's database |
 | `SettingsChanged(a{sv})` | signal | after `SetSetting` |
+| `GetCacheUsage()` | `→ (t, t, t, t, t, t)` | downloaded bytes/files, kept bytes/files, thumbnail bytes/files |
+| `ClearCache(s what)` | `→ t bytes` | `downloads` (not kept/open/unsynced), `thumbnails`, `listings` |
 
 Go side: `fs/sync_status.go` (status, pins, queue, activity),
 `fs/thumbnails.go` and `fs/thumbs_embedded.go` (thumbnail cache seeding),
