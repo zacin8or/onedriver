@@ -123,3 +123,75 @@ func GetPreauthenticated(rawURL string, limit int64) ([]byte, error) {
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
+
+// GetChildrenDownloadURLs returns pre-authenticated download URLs for the
+// files in a folder (one listing request per page). Range requests to these
+// go straight to the storage servers and don't count against Graph API
+// throttling. They expire after about an hour.
+func GetChildrenDownloadURLs(dirID string, auth *Auth) (map[string]string, error) {
+	resource := fmt.Sprintf("/me/drive/items/%s/children?$top=500", dirID)
+	out := make(map[string]string)
+	for resource != "" {
+		body, err := Get(resource, auth)
+		if err != nil {
+			return out, err
+		}
+		var page struct {
+			Value []struct {
+				ID          string `json:"id"`
+				DownloadURL string `json:"@microsoft.graph.downloadUrl"`
+			} `json:"value"`
+			NextLink string `json:"@odata.nextLink"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return out, err
+		}
+		for _, item := range page.Value {
+			if item.DownloadURL != "" {
+				out[item.ID] = item.DownloadURL
+			}
+		}
+		resource = strings.TrimPrefix(page.NextLink, GraphURL)
+	}
+	return out, nil
+}
+
+// GetRangePreauthenticated fetches bytes [start, start+length) from a
+// pre-authenticated download URL.
+func GetRangePreauthenticated(rawURL string, start, length uint64) ([]byte, error) {
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		if noteThrottle(resp) {
+			return nil, fmt.Errorf("%w: HTTP %d", ErrThrottled, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(length)+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		// whole file sent: cut out the range
+		if start+length > uint64(len(body)) {
+			if start >= uint64(len(body)) {
+				return nil, errors.New("short content")
+			}
+			length = uint64(len(body)) - start
+		}
+		body = body[start : start+length]
+	}
+	if uint64(len(body)) > length {
+		body = body[:length]
+	}
+	return body, nil
+}

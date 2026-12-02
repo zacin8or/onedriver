@@ -26,7 +26,7 @@ import (
 const (
 	lazyBlockSize   = 128 << 10 // FUSE readahead size, so one sniff = one request
 	lazyRangeBudget = 1 << 20   // ranged bytes per file before a full download
-	lazyIdle        = 2 * time.Minute
+	lazyIdle        = 10 * time.Minute
 )
 
 type lazyContent struct {
@@ -123,8 +123,12 @@ func (f *Filesystem) lazyRead(inode *Inode, in *fuse.ReadIn, cancel <-chan struc
 	sequential := missing > 0 && off >= lazyBlockSize && off == lz.lastEnd
 	lz.lastEnd = off + n
 	if !sequential && lz.ranged+missing*lazyBlockSize <= lazyRangeBudget && !f.IsOffline() {
+		t0 := time.Now()
 		data, err := f.lazyFetch(id, lz, first, last)
 		lz.mu.Unlock()
+		log.Debug().Str("id", id).Uint64("offset", off).Uint64("missing", missing).
+			Str("comm", callerComm(in.Caller.Pid)).
+			Dur("took", time.Since(t0)).Msg("Lazy read served.")
 		if err != nil {
 			log.Warn().Err(err).Str("path", inode.Path()).Msg("Range read failed.")
 			return fuse.ReadResultData(nil), fuse.EREMOTEIO, true
@@ -183,7 +187,17 @@ func (f *Filesystem) lazyFetch(id string, lz *lazyContent, first, last uint64) (
 		if end > lz.size {
 			end = lz.size
 		}
-		data, err := graph.GetItemContentRange(id, f.auth, start, end-start)
+		var data []byte
+		var err error
+		if u := f.downloadURL(id); u != "" {
+			data, err = graph.GetRangePreauthenticated(u, start, end-start)
+			if err != nil && !graph.IsThrottled(err) {
+				f.forgetDownloadURL(id) // probably expired; fall back to Graph
+				data, err = graph.GetItemContentRange(id, f.auth, start, end-start)
+			}
+		} else {
+			data, err = graph.GetItemContentRange(id, f.auth, start, end-start)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	headPrefetchWorkers = 8
+	headPrefetchWorkers = 12
 	headPrefetchMax     = 200 // files per folder
 )
 
@@ -123,7 +123,7 @@ func (f *Filesystem) prefetchHeadsAsync(children map[string]*Inode) {
 			break
 		}
 		if child.IsDir() || isLocalID(child.ID()) || child.Size() == 0 ||
-			!gioSniffs(child.Name()) || f.hasLocalContent(child) {
+			f.hasLocalContent(child) {
 			continue
 		}
 		jobs = append(jobs, child)
@@ -155,12 +155,25 @@ func (f *Filesystem) prefetchHead(inode *Inode) {
 	if loaded && (lz.version != version || lz.size != size) {
 		return // stale entry; Open will replace it
 	}
-	if _, ok := lz.blocks[0]; ok || graph.Throttled() {
+	if graph.Throttled() {
 		return
 	}
-	if _, err := f.lazyFetch(id, lz, 0, 0); err != nil {
-		log.Debug().Err(err).Str("id", id).Msg("Head prefetch failed.")
+	t0 := time.Now()
+	if _, ok := lz.blocks[0]; !ok {
+		if _, err := f.lazyFetch(id, lz, 0, 0); err != nil {
+			log.Debug().Err(err).Str("id", id).Msg("Head prefetch failed.")
+			return
+		}
 	}
+	// file manager plugins and image readers also read the end of files
+	if last := (size - 1) / lazyBlockSize; last > 0 {
+		if _, ok := lz.blocks[last]; !ok {
+			if _, err := f.lazyFetch(id, lz, last, last); err != nil {
+				log.Debug().Err(err).Str("id", id).Msg("Tail prefetch failed.")
+			}
+		}
+	}
+	log.Debug().Str("id", id).Dur("took", time.Since(t0)).Msg("Head prefetched.")
 }
 
 // folderViewSeen debounces folderViewed per folder.
@@ -192,6 +205,7 @@ func (f *Filesystem) FolderViewed(dirID string) {
 		if err != nil {
 			return
 		}
+		f.loadDownloadURLs(dirID)
 		f.prefetchHeadsAsync(children)
 		f.prefetchSubfolders(children)
 		f.seedDirAsync(dir)
@@ -231,5 +245,58 @@ func (f *Filesystem) prefetchSubfolders(children map[string]*Inode) {
 func (f *Filesystem) FolderViewedPath(path string) {
 	if dir := f.GetCachedPath(path); dir != nil {
 		f.FolderViewed(dir.ID())
+	}
+}
+
+// isImageName reports whether a file name looks like an image (file
+// managers read both ends of these while listing a folder).
+func isImageName(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+		".heic", ".heif", ".avif", ".jxl", ".svg", ".ico":
+		return true
+	}
+	return false
+}
+
+// --- pre-authenticated download URLs ---
+
+const downloadURLTTL = 45 * time.Minute
+
+type cachedURL struct {
+	url     string
+	fetched time.Time
+}
+
+var downloadURLs sync.Map // id -> cachedURL
+
+func (f *Filesystem) downloadURL(id string) string {
+	if v, ok := downloadURLs.Load(id); ok {
+		c := v.(cachedURL)
+		if time.Since(c.fetched) < downloadURLTTL {
+			return c.url
+		}
+		downloadURLs.Delete(id)
+	}
+	return ""
+}
+
+func (f *Filesystem) forgetDownloadURL(id string) {
+	downloadURLs.Delete(id)
+}
+
+// loadDownloadURLs caches download URLs for a folder's files with one
+// listing request, so range reads skip a Graph round trip each.
+func (f *Filesystem) loadDownloadURLs(dirID string) {
+	if f.IsOffline() || graph.Throttled() {
+		return
+	}
+	urls, err := graph.GetChildrenDownloadURLs(dirID, f.auth)
+	if err != nil {
+		log.Debug().Err(err).Str("dirID", dirID).Msg("Could not list download URLs.")
+	}
+	now := time.Now()
+	for id, u := range urls {
+		downloadURLs.Store(id, cachedURL{u, now})
 	}
 }
