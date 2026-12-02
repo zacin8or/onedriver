@@ -53,6 +53,10 @@ type Filesystem struct {
 
 	// thumbnail cache seeding, see thumbnails.go
 	thumbs *thumbSeeder
+
+	// id -> *lazyContent for files opened without downloading, see
+	// lazy_content.go
+	lazy sync.Map
 }
 
 // boltdb buckets

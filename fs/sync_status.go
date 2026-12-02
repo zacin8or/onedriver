@@ -964,6 +964,7 @@ func (f *Filesystem) fetchContent(inode *Inode) error {
 		f.markVerified(id, fd, inode.DriveItem.File.Hashes.QuickXorHash)
 	}
 	f.content.Close(id)
+	f.lazyDone(id)
 	inode.DriveItem.Size = size
 	f.finishDownload(d, nil)
 	return nil

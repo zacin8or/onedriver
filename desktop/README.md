@@ -109,10 +109,14 @@ Go side: `fs/sync_status.go` (status, pins, queue, activity),
   thumbnail, then gets an I/O error instead of the file. Downloaded files are
   left to the normal thumbnail tools, except `.clip`/`.blend`, which GNOME
   has none for.
-- onedriver downloads a whole file whenever anything opens it. Anything that
-  reads file contents (indexers, thumbnailers, MIME sniffing of files with
-  unknown extensions) will download those files. onedriver's debug log now
-  includes `pid` and `comm` on every `Open`, so you can see which program did it.
+- Opening a file no longer downloads it. Small reads (GIO sniffing the first
+  4 KB of every `.png` to work out its type, file manager plugins such as
+  rom-properties reading headers) are served with HTTP range requests in
+  128 KB blocks. The whole file is downloaded once a program reads straight
+  through past the first block, or has read more than 1 MB by range. When a
+  folder is listed, the first block of files GIO will sniff is fetched in
+  parallel. Opening for writing still downloads first. onedriver's debug log
+  includes `pid` and `comm` on every `Open`.
 - Icons: emblems and tray icons are original flat designs with a uniform 2 px
   stroke. The folder icons use the Adwaita folder and its
   `weather-overcast-symbolic` cloud (CC-BY-SA 3.0, GNOME Project).

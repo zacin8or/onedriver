@@ -248,6 +248,7 @@ func (f *Filesystem) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.
 	f.opendirs[in.NodeId] = entries
 	f.opendirsM.Unlock()
 
+	f.prefetchHeadsAsync(children)
 	f.seedDirAsync(dir)
 	return fuse.OK
 }
@@ -542,26 +543,20 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 		return fuse.OK
 	}
 
+	if flags&(os.O_WRONLY|os.O_RDWR) == 0 && !f.IsOffline() {
+		// Read-only: don't download yet. Many programs only peek at the
+		// start of a file (MIME sniffing, file manager plugins); Read()
+		// fetches small reads by range and downloads the whole file only
+		// once a program reads more than that.
+		f.lazyOpen(inode, remoteHash)
+		ctx.Debug().Msg("Opened without downloading; content is fetched on read.")
+		return fuse.OK
+	}
+
 	ctx.Info().Msg(
 		"Not using cached item due to file hash mismatch, fetching content from API.",
 	)
-
-	// write to tempfile first to ensure our download is good
-	tempID := "temp-" + id
-	temp, err := f.content.Open(tempID)
-	if err != nil {
-		ctx.Error().Err(err).Msg("Failed to create tempfile for download.")
-		return fuse.EIO
-	}
-	defer f.content.Delete(tempID)
-
-	// replace content only on a match
-	d, dlCtx := f.startDownload(id, path, in.Caller.Pid, true, cancel)
-	size, err := graph.GetItemContentStreamContext(dlCtx, id, f.auth, temp, inode.DriveItem.Size, d.progress)
-	if err == nil && !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
-		err = errors.New("checksum mismatch")
-	}
-	err = f.finishDownload(d, err)
+	err = f.downloadLocked(inode, path, fd, in.Caller.Pid, cancel)
 	if errors.Is(err, errCancelledByUser) {
 		ctx.Info().Msg("Download cancelled by user.")
 		return fuse.Status(syscall.ECANCELED)
@@ -570,13 +565,44 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 		ctx.Error().Err(err).Msg("Failed to fetch remote content.")
 		return fuse.EREMOTEIO
 	}
+	return fuse.OK
+}
+
+// downloadLocked downloads an item's content into its cache file fd,
+// verifying the checksum first. The caller holds inode.Lock().
+// path is passed in because Inode.Path() takes the inode's read lock.
+func (f *Filesystem) downloadLocked(inode *Inode, path string, fd *os.File, pid uint32, cancel <-chan struct{}) error {
+	id := inode.DriveItem.ID
+	var remoteHash string
+	if inode.DriveItem.File != nil {
+		remoteHash = inode.DriveItem.File.Hashes.QuickXorHash
+	}
+
+	// write to tempfile first to ensure our download is good
+	tempID := "temp-" + id
+	temp, err := f.content.Open(tempID)
+	if err != nil {
+		return err
+	}
+	defer f.content.Delete(tempID)
+
+	// replace content only on a match
+	d, dlCtx := f.startDownload(id, path, pid, true, cancel)
+	size, err := graph.GetItemContentStreamContext(dlCtx, id, f.auth, temp, inode.DriveItem.Size, d.progress)
+	if err == nil && !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
+		err = errors.New("checksum mismatch")
+	}
+	if err = f.finishDownload(d, err); err != nil {
+		return err
+	}
 	temp.Seek(0, 0) // being explicit, even though already done in hashstream func
 	fd.Seek(0, 0)
 	fd.Truncate(0)
 	io.Copy(fd, temp)
 	inode.DriveItem.Size = size
 	f.markVerified(id, fd, remoteHash)
-	return fuse.OK
+	f.lazyDone(id)
+	return nil
 }
 
 // Unlink deletes a child file.
@@ -633,6 +659,14 @@ func (f *Filesystem) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (
 		Int("bufsize", len(buf)).
 		Logger()
 	ctx.Trace().Msg("")
+
+	// opened without downloading: serve from ranges, or download now
+	if res, status, handled := f.lazyRead(inode, in, cancel); handled {
+		if status != fuse.OK {
+			ctx.Warn().Str("status", status.String()).Msg("Fetching content on read failed.")
+		}
+		return res, status
+	}
 
 	fd, err := f.content.Open(id)
 	if err != nil {
