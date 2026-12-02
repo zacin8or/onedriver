@@ -151,6 +151,40 @@ func (s *syncService) GetActivity() (bool, []activityEntry, []activityEntry, *db
 	return !s.fs.IsOffline(), conv(active), conv(recent), nil
 }
 
+type transferEntry struct {
+	Path       string
+	Kind       string
+	Program    string
+	Pid        uint32
+	Done       uint64
+	Total      uint64
+	ElapsedMs  uint64
+	Foreground bool
+}
+
+// GetTransfers returns in-flight transfers as (path, kind, program, pid,
+// bytes done, bytes total, elapsed ms, foreground). foreground is true when a
+// program is blocked opening the file. Upload byte counts are not tracked.
+func (s *syncService) GetTransfers() ([]transferEntry, *dbus.Error) {
+	ts := s.fs.Transfers()
+	out := make([]transferEntry, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, transferEntry{s.abs(t.Path), t.Kind, t.Program, t.Pid,
+			t.Done, t.Total, uint64(t.Elapsed.Milliseconds()), t.Foreground})
+	}
+	return out, nil
+}
+
+// CancelTransfer cancels an in-flight download. A program waiting to open the
+// file gets ECANCELED.
+func (s *syncService) CancelTransfer(path string) (bool, *dbus.Error) {
+	r, ok := s.rel(path)
+	if !ok {
+		return false, nil
+	}
+	return s.fs.CancelDownload(r), nil
+}
+
 func (s *syncService) abs(rel string) string {
 	if rel == "/" || rel == "" {
 		return s.mount
@@ -194,6 +228,7 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 				Methods: introspect.Methods(svc),
 				Signals: []introspect.Signal{
 					{Name: "StatusChanged", Args: []introspect.Arg{{Name: "paths", Type: "as"}}},
+					{Name: "TransfersChanged"},
 				},
 			},
 		},
@@ -213,6 +248,9 @@ func startDBus(filesystem *fs.Filesystem, mountpoint string) {
 			abs[i] = svc.abs(p)
 		}
 		conn.Emit(dbusPath, dbusIface+".StatusChanged", abs)
+	})
+	filesystem.SetTransferListener(func() {
+		conn.Emit(dbusPath, dbusIface+".TransfersChanged")
 	})
 	log.Info().Str("name", dbusName).Msg("Desktop integration D-Bus service started.")
 }

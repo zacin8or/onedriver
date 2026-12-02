@@ -51,3 +51,6 @@ debian/files
 *.build*
 *.upload
 *.tar.xz
+
+# desktop integration: the Shell extension dir matches onedriver-*/ above
+!desktop/gnome-shell/onedriver-status@onedriver.local/

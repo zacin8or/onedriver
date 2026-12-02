@@ -1,0 +1,37 @@
+.onedriver-header { font-weight: bold; }
+.onedriver-activity-item { spacing: 10px; }
+.onedriver-rows { spacing: 4px; }
+.onedriver-title { font-weight: 500; }
+.onedriver-subtitle { font-size: smaller; color: rgba(255, 255, 255, 0.6); }
+.onedriver-error { color: #ff6b61; }
+
+.onedriver-bar {
+    height: 4px;
+    border-radius: 2px;
+    background-color: rgba(255, 255, 255, 0.15);
+}
+.onedriver-bar-fill {
+    height: 4px;
+    border-radius: 2px;
+    background-color: -st-accent-color;
+}
+.onedriver-bar-unknown { background-color: rgba(255, 255, 255, 0.35); }
+
+.onedriver-cancel {
+    padding: 6px;
+    border-radius: 99px;
+    color: rgba(255, 255, 255, 0.8);
+}
+.onedriver-cancel:hover { background-color: rgba(255, 255, 255, 0.12); color: #fff; }
+.onedriver-cancel:active { background-color: rgba(255, 255, 255, 0.2); }
+
+.onedriver-card {
+    background-color: #2e2e33;
+    color: #fff;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    padding: 12px 10px 12px 14px;
+    spacing: 12px;
+}
+.onedriver-card-row { spacing: 12px; }

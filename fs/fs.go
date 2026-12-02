@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -547,12 +546,16 @@ func (f *Filesystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Ope
 	defer f.content.Delete(tempID)
 
 	// replace content only on a match
-	f.trackDownloadStart(id, path)
-	size, err := graph.GetItemContentStream(id, f.auth, temp)
+	d, dlCtx := f.startDownload(id, path, in.Caller.Pid, true, cancel)
+	size, err := graph.GetItemContentStreamContext(dlCtx, id, f.auth, temp, inode.DriveItem.Size, d.progress)
 	if err == nil && !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
 		err = errors.New("checksum mismatch")
 	}
-	f.trackDownloadDone(id, path, err)
+	err = f.finishDownload(d, err)
+	if errors.Is(err, errCancelledByUser) {
+		ctx.Info().Msg("Download cancelled by user.")
+		return fuse.Status(syscall.ECANCELED)
+	}
 	if err != nil {
 		ctx.Error().Err(err).Msg("Failed to fetch remote content.")
 		return fuse.EREMOTEIO
@@ -880,14 +883,4 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 
 	// whew! item renamed
 	return fuse.OK
-}
-
-// callerComm returns the process name of a FUSE caller, for logging which
-// program triggered an open (and therefore a download).
-func callerComm(pid uint32) string {
-	comm, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/comm")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(comm))
 }

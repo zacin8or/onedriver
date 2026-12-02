@@ -8,11 +8,17 @@ This fork adds OneDrive-for-Windows-style integration to onedriver on GNOME.
 - **Right-click actions:** *Always Keep on This Device* (downloads now, and
   keeps new files in that folder downloaded), *Stop Keeping on This Device*,
   *Free Up Space*.
-- **Top-bar indicator** (GNOME Shell extension): what's syncing, recent
-  activity and errors. Click an entry to show it in Files.
+- **Top-bar indicator** (GNOME Shell extension): what's syncing (live, with
+  progress bars), recent activity and errors. Click an entry to show it in
+  Files.
+- **Download card:** when a program opens a file that isn't downloaded yet and
+  the download takes more than half a second, a small card appears under the
+  top bar with the program, progress, time left and a Cancel button. Cancelling
+  makes the program's open fail with "Operation canceled". Background readers
+  (thumbnailers, the indexer, Files itself) never show the card.
 - **Cloud folder icon** on the mount folder and on its sidebar bookmark.
 
-It also fixes two performance problems in onedriver itself:
+It also fixes performance problems in onedriver itself:
 
 - `statfs` made a round trip to Microsoft Graph (~1 s) on every call. Files
   calls it a lot, so browsing ran below 1 fps. Quota info is now cached for 60 s
@@ -21,6 +27,9 @@ It also fixes two performance problems in onedriver itself:
   while holding the inode lock, which also blocked `stat()` on that file. Files
   opens files repeatedly to sniff their MIME type. Verified content is now
   remembered (by size, mtime and hash), and the record survives restarts.
+- Downloads stream to disk instead of buffering 10 MB chunks in memory, skip a
+  metadata round trip before starting, resume after a dropped connection, and
+  only time out when stalled (no data for 60 s) rather than after 60 s total.
 
 ## Build and install
 
@@ -58,7 +67,10 @@ are absolute and under the mountpoint.
 | `Pin(s path)` / `Unpin(s path)` | | pins persist in onedriver's database |
 | `FreeSpace(s path)` | `→ t bytes` | skips open files and files with pending uploads |
 | `GetActivity()` | `→ (b online, a(sssx) active, a(sssx) recent)` | entries are (path, kind, detail, unix time) |
+| `GetTransfers()` | `→ a(sssutttb)` | in-flight transfers: (path, kind, program, pid, bytes done, bytes total, elapsed ms, foreground). foreground means a program is blocked opening the file. Upload byte counts aren't tracked |
+| `CancelTransfer(s path)` | `→ b` | cancels a download |
 | `StatusChanged(as paths)` | signal | changed paths plus their ancestors, at most twice a second |
+| `TransfersChanged()` | signal | a transfer started or finished (sent immediately; poll `GetTransfers` for progress) |
 
 Go side: `fs/sync_status.go` (status, pins, activity), `fs/content_verify.go`,
 `fs/drive_cache.go`, `cmd/onedriver/dbus.go`.

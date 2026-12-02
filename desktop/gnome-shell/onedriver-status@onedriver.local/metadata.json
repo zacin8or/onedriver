@@ -1,0 +1,7 @@
+{
+  "uuid": "onedriver-status@onedriver.local",
+  "name": "onedriver Status",
+  "description": "Top-bar indicator for onedriver: what is syncing, recent activity and errors.",
+  "shell-version": ["49", "50", "51"],
+  "version": 1
+}

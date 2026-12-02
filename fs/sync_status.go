@@ -5,11 +5,15 @@ package fs
 // enough to call for every file a file manager displays.
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jstaf/onedriver/fs/graph"
@@ -50,20 +54,21 @@ var bucketPinned = []byte("pinned")
 type syncTracker struct {
 	mu        sync.Mutex
 	uploads   map[string]string // id -> path at queue time
-	downloads map[string]string
+	downloads map[string]*download
 	failed    map[string]Activity
 	recent    []Activity
 	pinned    map[string]bool
 
-	pending  map[string]struct{} // ids whose status changed since last flush
-	listener func(paths []string)
-	kick     chan struct{} // wakes the pin sweeper
+	pending     map[string]struct{} // ids whose status changed since last flush
+	listener    func(paths []string)
+	onTransfers func()        // called right away when a transfer starts or ends
+	kick        chan struct{} // wakes the pin sweeper
 }
 
 func newSyncTracker() *syncTracker {
 	return &syncTracker{
 		uploads:   make(map[string]string),
-		downloads: make(map[string]string),
+		downloads: make(map[string]*download),
 		failed:    make(map[string]Activity),
 		pinned:    make(map[string]bool),
 		pending:   make(map[string]struct{}),
@@ -163,25 +168,174 @@ func (f *Filesystem) trackUploadCancelled(id string) {
 	f.sync.mu.Unlock()
 }
 
-func (f *Filesystem) trackDownloadStart(id, path string) {
+// SetTransferListener registers a callback run (unbatched) whenever a
+// download starts or finishes, so a progress UI can appear promptly.
+func (f *Filesystem) SetTransferListener(fn func()) {
 	f.sync.mu.Lock()
-	f.sync.downloads[id] = path
-	f.sync.pending[id] = struct{}{}
+	f.sync.onTransfers = fn
 	f.sync.mu.Unlock()
 }
 
-func (f *Filesystem) trackDownloadDone(id, path string, err error) {
+func (f *Filesystem) transfersChanged() {
 	f.sync.mu.Lock()
-	delete(f.sync.downloads, id)
+	fn := f.sync.onTransfers
+	f.sync.mu.Unlock()
+	if fn != nil {
+		go fn()
+	}
+}
+
+// errCancelledByUser is returned when a download was cancelled from the UI.
+var errCancelledByUser = errors.New("cancelled by user")
+
+// download is an in-flight content download.
+type download struct {
+	id, path   string
+	pid        uint32
+	program    string
+	foreground bool // a program is blocked in open() waiting for it
+	started    time.Time
+	done       uint64 // atomic
+	total      uint64 // atomic
+	cancel     context.CancelFunc
+	byUser     int32 // atomic, 1 if cancelled from the UI
+}
+
+func (d *download) progress(done, total uint64) {
+	atomic.StoreUint64(&d.done, done)
+	atomic.StoreUint64(&d.total, total)
+}
+
+// startDownload registers a download. The returned context is cancelled when
+// the user cancels it, or when fuseCancel fires (the opening program gave up).
+func (f *Filesystem) startDownload(id, path string, pid uint32, foreground bool,
+	fuseCancel <-chan struct{}) (*download, context.Context) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pid, program := callerProcess(pid)
+	d := &download{
+		id: id, path: path, pid: pid, program: program,
+		foreground: foreground, started: time.Now(), cancel: cancel,
+	}
+	if fuseCancel != nil {
+		go func() {
+			select {
+			case <-fuseCancel:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	f.sync.mu.Lock()
+	f.sync.downloads[id] = d
+	f.sync.pending[id] = struct{}{}
+	f.sync.mu.Unlock()
+	f.transfersChanged()
+	return d, ctx
+}
+
+// finishDownload unregisters a download and records the outcome. It returns
+// errCancelledByUser in place of the context error if the user cancelled it.
+func (f *Filesystem) finishDownload(d *download, err error) error {
+	d.cancel()
+	f.sync.mu.Lock()
+	if f.sync.downloads[d.id] == d {
+		delete(f.sync.downloads, d.id)
+	}
+	f.sync.pending[d.id] = struct{}{}
 	if err == nil {
-		delete(f.sync.failed, id)
+		delete(f.sync.failed, d.id)
 	}
 	f.sync.mu.Unlock()
-	if err != nil {
-		f.trackFailure(id, path, "download failed: "+err.Error())
-		return
+	f.transfersChanged()
+
+	switch {
+	case err == nil:
+		f.addActivity(Activity{ID: d.id, Path: d.path, Kind: "download"})
+	case atomic.LoadInt32(&d.byUser) == 1:
+		f.addActivity(Activity{ID: d.id, Path: d.path, Kind: "cancelled"})
+		return errCancelledByUser
+	case errors.Is(err, context.Canceled):
+		// the opening program went away; not worth reporting
+	default:
+		f.trackFailure(d.id, d.path, "download failed: "+err.Error())
 	}
-	f.addActivity(Activity{ID: id, Path: path, Kind: "download"})
+	return err
+}
+
+// CancelDownload cancels an in-flight download of the file at path.
+func (f *Filesystem) CancelDownload(path string) bool {
+	f.sync.mu.Lock()
+	defer f.sync.mu.Unlock()
+	for _, d := range f.sync.downloads {
+		if d.path == path {
+			atomic.StoreInt32(&d.byUser, 1)
+			d.cancel()
+			return true
+		}
+	}
+	return false
+}
+
+// Transfer describes an in-flight upload or download for progress UIs.
+type Transfer struct {
+	Path       string
+	Kind       string // download, upload
+	Program    string // process name of the program that opened the file
+	Pid        uint32
+	Done       uint64 // bytes so far (0 for uploads: not tracked)
+	Total      uint64 // expected bytes, 0 if unknown
+	Elapsed    time.Duration
+	Foreground bool // a program is waiting for this download
+}
+
+// Transfers lists in-flight transfers, oldest first.
+func (f *Filesystem) Transfers() []Transfer {
+	f.sync.mu.Lock()
+	defer f.sync.mu.Unlock()
+	out := make([]Transfer, 0, len(f.sync.downloads)+len(f.sync.uploads))
+	now := time.Now()
+	for _, d := range f.sync.downloads {
+		out = append(out, Transfer{
+			Path: d.path, Kind: "download", Program: d.program, Pid: d.pid,
+			Done: atomic.LoadUint64(&d.done), Total: atomic.LoadUint64(&d.total),
+			Elapsed: now.Sub(d.started), Foreground: d.foreground,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Elapsed > out[j].Elapsed })
+	for _, p := range f.sync.uploads {
+		out = append(out, Transfer{Path: p, Kind: "upload"})
+	}
+	return out
+}
+
+// callerProcess maps a FUSE caller (a thread id) to its process id and
+// process name.
+func callerProcess(tid uint32) (uint32, string) {
+	if tid == 0 {
+		return 0, ""
+	}
+	pid := tid
+	if status, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(tid), 10) + "/status"); err == nil {
+		for _, line := range strings.Split(string(status), "\n") {
+			if strings.HasPrefix(line, "Tgid:") {
+				if v, err := strconv.ParseUint(strings.TrimSpace(line[5:]), 10, 32); err == nil {
+					pid = uint32(v)
+				}
+				break
+			}
+		}
+	}
+	comm, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/comm")
+	if err != nil {
+		return pid, ""
+	}
+	return pid, strings.TrimSpace(string(comm))
+}
+
+// callerComm returns the process name of a FUSE caller, for logging.
+func callerComm(tid uint32) string {
+	_, comm := callerProcess(tid)
+	return comm
 }
 
 func (f *Filesystem) trackFailure(id, path, detail string) {
@@ -400,8 +554,8 @@ func (f *Filesystem) SyncActivity() (active []Activity, recent []Activity) {
 	for id, p := range f.sync.uploads {
 		active = append(active, Activity{ID: id, Path: p, Kind: "upload"})
 	}
-	for id, p := range f.sync.downloads {
-		active = append(active, Activity{ID: id, Path: p, Kind: "download"})
+	for id, d := range f.sync.downloads {
+		active = append(active, Activity{ID: id, Path: d.path, Kind: "download"})
 	}
 	for i := len(f.sync.recent) - 1; i >= 0; i-- {
 		recent = append(recent, f.sync.recent[i])
@@ -597,27 +751,24 @@ func (f *Filesystem) fetchContent(inode *Inode) error {
 		return nil
 	}
 
-	f.trackDownloadStart(id, path)
+	d, ctx := f.startDownload(id, path, 0, false, nil)
 	tempID := "temp-" + id
 	temp, err := f.content.Open(tempID)
 	if err != nil {
-		f.trackDownloadDone(id, path, err)
-		return err
+		return f.finishDownload(d, err)
 	}
 	defer f.content.Delete(tempID)
 
-	size, err := graph.GetItemContentStream(id, f.auth, temp)
+	size, err := graph.GetItemContentStreamContext(ctx, id, f.auth, temp, inode.DriveItem.Size, d.progress)
 	if err == nil && !inode.VerifyChecksum(graph.QuickXORHashStream(temp)) {
 		err = errors.New("checksum mismatch")
 	}
 	if err != nil {
-		f.trackDownloadDone(id, path, err)
-		return err
+		return f.finishDownload(d, err)
 	}
 	fd, err := f.content.Open(id)
 	if err != nil {
-		f.trackDownloadDone(id, path, err)
-		return err
+		return f.finishDownload(d, err)
 	}
 	temp.Seek(0, 0)
 	fd.Seek(0, 0)
@@ -628,6 +779,6 @@ func (f *Filesystem) fetchContent(inode *Inode) error {
 	}
 	f.content.Close(id)
 	inode.DriveItem.Size = size
-	f.trackDownloadDone(id, path, nil)
+	f.finishDownload(d, nil)
 	return nil
 }
