@@ -219,6 +219,14 @@ func (f *Filesystem) applyDelta(delta *graph.DriveItem) error {
 		return nil
 	}
 
+	// renamed locally while its first upload ran: the server copy still has
+	// the old name until the upload manager fixes it, don't revert to it
+	if f.uploads.RenamePending(id) {
+		ctx.Debug().Str("delta", "skip").
+			Msg("Skipping delta, a rename of this item is waiting to reach the server.")
+		return nil
+	}
+
 	// does the item exist locally? if not, add the delta to the cache under the
 	// appropriate parent
 	if local == nil {
