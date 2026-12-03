@@ -886,11 +886,15 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 	}
 
 	if existing != nil {
-		// the server already dropped it (Remove above, or the rename's
-		// conflictBehavior=replace); drop our copy so the name is not doubled
+		// The server already dropped it (Remove above, or the rename's
+		// conflictBehavior=replace). Take it out of the folder so the name is
+		// not listed twice, but keep it cached: when it differed from newName
+		// only by case, the kernel still has an entry for it under its own
+		// spelling and would get ENOENT for a file that, case-insensitively,
+		// exists. A later delta deletion removes it for good.
 		existingID := existing.ID()
-		f.DeleteID(existingID)
-		f.content.Delete(existingID)
+		f.detachID(existingID)
+		f.uploads.CancelUpload(existingID)
 	}
 
 	if err := f.MovePath(oldParentID, newParentID, name, newName, f.auth); err != nil {

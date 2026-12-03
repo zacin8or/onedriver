@@ -200,6 +200,34 @@ func TestRenameDuringUpload(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "Temp file still exists locally.")
 }
 
+// Same as TestRenameDuringUpload, but the rename only lands once the upload
+// is running, so the server copy is created under the temp name and has to be
+// renamed afterwards.
+func TestRenameDuringRunningUpload(t *testing.T) {
+	t.Parallel()
+	fname := filepath.Join(TestDir, "atomic_save_running.bin")
+	tmpName := filepath.Join(TestDir, ".xdp-atomic_save_running.bin-Ef34Gh")
+	content := make([]byte, 15*1024*1024) // two chunks, keeps the upload busy
+	_, err := rand.Read(content)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(tmpName, content, 0644))
+
+	// the upload manager starts queued uploads every 2s, and 15MB takes longer
+	// than that to send
+	time.Sleep(3 * time.Second)
+	require.NoError(t, os.Rename(tmpName, fname), "Rename during upload failed.")
+
+	assert.Eventually(t, func() bool {
+		item, err := graph.GetItemPath("/onedriver_tests/atomic_save_running.bin", auth)
+		return err == nil && item != nil && item.Size == uint64(len(content))
+	}, retrySeconds, 3*time.Second, "Saved file never reached the server under its real name.")
+	_, err = graph.GetItemPath("/onedriver_tests/.xdp-atomic_save_running.bin-Ef34Gh", auth)
+	assert.Error(t, err, "Temp file still exists on the server.")
+	got, err := os.ReadFile(fname)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(content, got), "Renamed file has the wrong content.")
+}
+
 // test that copies work as expected
 func TestCopy(t *testing.T) {
 	t.Parallel()
