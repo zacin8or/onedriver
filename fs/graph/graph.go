@@ -13,12 +13,14 @@ import (
 	"regexp"
 	"time"
 
-	"dario.cat/mergo"
 	"github.com/rs/zerolog/log"
 )
 
 // GraphURL is the API endpoint of Microsoft Graph
 const GraphURL = "https://graph.microsoft.com/v1.0"
+
+// graphBaseURL can be overridden in tests to point at a local httptest server.
+var graphBaseURL = GraphURL
 
 // graphError is an internal struct used when decoding Graph's error messages
 type graphError struct {
@@ -35,17 +37,18 @@ type Header struct {
 
 // Request performs an authenticated request to Microsoft Graph
 func Request(resource string, auth *Auth, method string, content io.Reader, headers ...Header) ([]byte, error) {
-	if auth == nil || auth.AccessToken == "" {
+	if auth == nil || auth.accessToken() == "" {
 		// a catch all condition to avoid wiping our auth by accident
 		log.Error().Msg("Auth was empty and we attempted to make a request with it!")
 		return nil, errors.New("cannot make a request with empty auth")
 	}
 
 	auth.Refresh()
+	usedToken := auth.accessToken()
 
 	client := &http.Client{Timeout: 60 * time.Second}
-	request, _ := http.NewRequest(method, GraphURL+resource, content)
-	request.Header.Add("Authorization", "bearer "+auth.AccessToken)
+	request, _ := http.NewRequest(method, graphBaseURL+resource, content)
+	request.Header.Add("Authorization", "bearer "+usedToken)
 	switch method { // request type-specific code here
 	case "PATCH":
 		request.Header.Add("If-Match", "*")
@@ -68,17 +71,22 @@ func Request(resource string, auth *Auth, method string, content io.Reader, head
 	response.Body.Close()
 
 	if response.StatusCode == 401 {
-		var err graphError
-		json.Unmarshal(body, &err)
+		var gErr graphError
+		json.Unmarshal(body, &gErr)
 		log.Warn().
-			Str("code", err.Error.Code).
-			Str("message", err.Error.Message).
-			Msg("Authentication token invalid or new app permissions required, " +
-				"forcing reauth before retrying.")
+			Str("code", gErr.Error.Code).
+			Str("message", gErr.Error.Message).
+			Msg("Authentication token invalid, attempting renewal before retrying.")
 
-		reauth := newAuth(auth.AuthConfig, auth.path, false)
-		mergo.Merge(auth, reauth, mergo.WithOverride)
-		request.Header.Set("Authorization", "bearer "+auth.AccessToken)
+		newToken, refreshErr := auth.handleUnauthorized(usedToken)
+		if refreshErr != nil {
+			if IsOffline(refreshErr) {
+				return nil, refreshErr
+			}
+			return nil, fmt.Errorf("HTTP %d - %s: %s",
+				response.StatusCode, gErr.Error.Code, gErr.Error.Message)
+		}
+		request.Header.Set("Authorization", "bearer "+newToken)
 	}
 	if response.StatusCode >= 500 || response.StatusCode == 401 {
 		// the onedrive API is having issues, retry once

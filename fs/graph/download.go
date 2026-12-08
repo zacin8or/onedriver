@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"time"
-
-	"dario.cat/mergo"
 )
 
 // downloadStallTimeout aborts a download that has received no data for this
@@ -55,15 +53,16 @@ func GetItemContentStreamContext(ctx context.Context, id string, auth *Auth,
 		if IsThrottled(err) {
 			return n, err
 		}
-		if attempt+1 >= downloadAttempts || (errors.As(err, &hErr) && hErr.code < 500 && hErr.code != 401) {
+		if attempt+1 >= downloadAttempts || (errors.As(err, &hErr) && (hErr.noRetry || (hErr.code < 500 && hErr.code != 401))) {
 			return n, err
 		}
 	}
 }
 
 type httpStatusError struct {
-	code int
-	msg  string
+	code    int
+	msg     string
+	noRetry bool
 }
 
 func (e httpStatusError) Error() string { return e.msg }
@@ -71,10 +70,11 @@ func (e httpStatusError) Error() string { return e.msg }
 // streamContent performs one GET of /content starting at offset.
 func streamContent(parent context.Context, id string, auth *Auth, offset uint64,
 	output io.Writer, onLength func(uint64), progress func(uint64)) (uint64, error) {
-	if auth == nil || auth.AccessToken == "" {
+	if auth == nil || auth.accessToken() == "" {
 		return 0, errors.New("cannot make a request with empty auth")
 	}
 	auth.Refresh()
+	usedToken := auth.accessToken()
 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -82,8 +82,8 @@ func streamContent(parent context.Context, id string, auth *Auth, offset uint64,
 	defer stall.Stop()
 
 	request, _ := http.NewRequestWithContext(ctx, "GET",
-		fmt.Sprintf("%s/me/drive/items/%s/content", GraphURL, id), nil)
-	request.Header.Set("Authorization", "bearer "+auth.AccessToken)
+		fmt.Sprintf("%s/me/drive/items/%s/content", graphBaseURL, id), nil)
+	request.Header.Set("Authorization", "bearer "+usedToken)
 	if offset > 0 {
 		request.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
@@ -101,10 +101,18 @@ func streamContent(parent context.Context, id string, auth *Auth, offset uint64,
 		var gErr graphError
 		json.Unmarshal(body, &gErr)
 		if response.StatusCode == 401 {
-			reauth := newAuth(auth.AuthConfig, auth.path, false)
-			mergo.Merge(auth, reauth, mergo.WithOverride)
+			if _, refreshErr := auth.handleUnauthorized(usedToken); refreshErr != nil {
+				if IsOffline(refreshErr) {
+					return 0, refreshErr
+				}
+				return 0, httpStatusError{
+					code:    response.StatusCode,
+					msg:     fmt.Sprintf("HTTP %d - %s: %s", response.StatusCode, gErr.Error.Code, gErr.Error.Message),
+					noRetry: true,
+				}
+			}
 		}
-		return 0, httpStatusError{response.StatusCode, fmt.Sprintf("HTTP %d - %s: %s",
+		return 0, httpStatusError{code: response.StatusCode, msg: fmt.Sprintf("HTTP %d - %s: %s",
 			response.StatusCode, gErr.Error.Code, gErr.Error.Message)}
 	}
 	if offset > 0 && response.StatusCode != http.StatusPartialContent {
