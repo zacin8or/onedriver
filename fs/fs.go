@@ -25,71 +25,6 @@ func (f *Filesystem) getInodeContent(i *Inode) *[]byte {
 	return &data
 }
 
-// remoteID uploads a file to obtain a Onedrive ID if it doesn't already
-// have one. This is necessary to avoid race conditions against uploads if the
-// file has not already been uploaded.
-func (f *Filesystem) remoteID(i *Inode) (string, error) {
-	if i.IsDir() {
-		// Directories are always created with an ID. (And this method is only
-		// really used for files anyways...)
-		return i.ID(), nil
-	}
-
-	originalID := i.ID()
-	if isLocalID(originalID) && f.auth.AccessToken != "" {
-		// perform a blocking upload of the item
-		data := f.getInodeContent(i)
-		session, err := NewUploadSession(i, data)
-		if err != nil {
-			return originalID, err
-		}
-
-		i.Lock()
-		name := i.DriveItem.Name
-		err = session.Upload(f.auth)
-		if err != nil {
-			i.Unlock()
-
-			if strings.Contains(err.Error(), "nameAlreadyExists") {
-				// A file with this name already exists on the server, get its ID and
-				// use that. This is probably the same file, but just got uploaded
-				// earlier.
-				children, err := graph.GetItemChildren(i.ParentID(), f.auth)
-				if err != nil {
-					return originalID, err
-				}
-				for _, child := range children {
-					if child.Name == name {
-						log.Info().
-							Str("name", name).
-							Str("originalID", originalID).
-							Str("newID", child.ID).
-							Msg("Exchanged ID.")
-						return child.ID, f.MoveID(originalID, child.ID)
-					}
-				}
-			}
-			// failed to obtain an ID, return whatever it was beforehand
-			return originalID, err
-		}
-
-		// we just successfully uploaded a copy, no need to do it again
-		i.hasChanges = false
-		i.DriveItem.ETag = session.ETag
-		i.Unlock()
-
-		// this is all we really wanted from this transaction
-		err = f.MoveID(originalID, session.ID)
-		log.Info().
-			Str("name", name).
-			Str("originalID", originalID).
-			Str("newID", session.ID).
-			Msg("Exchanged ID.")
-		return session.ID, err
-	}
-	return originalID, nil
-}
-
 var disallowedRexp = regexp.MustCompile(`(?i)LPT[0-9]|COM[0-9]|_vti_|["*:<>?\/\\\|]`)
 
 // isNameRestricted returns true if the name is disallowed according to the doc here:
@@ -868,6 +803,13 @@ func (f *Filesystem) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fu
 }
 
 // Rename renames and/or moves an inode.
+//
+// A file that has not finished its first upload has no remote ID yet. Renaming
+// it is purely local: its pending upload creates it under the new name, and the
+// upload manager renames the remote copy if the upload was already running.
+// Uploading here instead races the upload manager for the same path and can
+// fail the rename, which is how atomic saves (write temp, rename over the
+// original) used to leave files stranded under their temp names.
 func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name string, newName string) fuse.Status {
 	if isNameRestricted(newName) {
 		return fuse.EINVAL
@@ -888,10 +830,13 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 		return fuse.ENOENT
 	}
 	dest := filepath.Join(newParentItem.Path(), newName)
+	newParentID := newParentItem.ID()
 
 	inode, _ := f.GetChild(oldParentID, name, f.auth)
-	id, err := f.remoteID(inode)
-	newParentID := newParentItem.ID()
+	if inode == nil {
+		return fuse.ENOENT
+	}
+	id := inode.ID()
 
 	ctx := log.With().
 		Str("op", "Rename").
@@ -905,25 +850,56 @@ func (f *Filesystem) Rename(cancel <-chan struct{}, in *fuse.RenameIn, name stri
 		Uint64("dstNodeID", in.Newdir).
 		Msg("")
 
-	if isLocalID(id) || err != nil {
-		// uploads will fail without an id
-		ctx.Error().Err(err).
-			Msg("ID of item to move cannot be local and we failed to obtain an ID.")
-		return fuse.EREMOTEIO
+	// an existing destination is replaced (unless it is the item itself, as in
+	// a case-only rename)
+	existing, _ := f.GetChild(newParentID, newName, f.auth)
+	if existing != nil && existing.ID() == id {
+		existing = nil
+	}
+	if existing != nil && existing.IsDir() {
+		if !inode.IsDir() {
+			return fuse.Status(syscall.EISDIR)
+		}
+		if existing.HasChildren() {
+			return fuse.Status(syscall.ENOTEMPTY)
+		}
 	}
 
-	// perform remote rename
-	if err = graph.Rename(id, newName, newParentID, f.auth); err != nil {
-		ctx.Error().Err(err).Msg("Failed to rename remote item.")
-		return fuse.EREMOTEIO
+	if isLocalID(id) {
+		// Not uploaded yet, so there is nothing to rename on the server. A
+		// replaced destination that exists remotely must go, though, or the
+		// upload would land beside it.
+		if existing != nil && !isLocalID(existing.ID()) {
+			if f.IsOffline() {
+				return fuse.EROFS
+			}
+			if err := graph.Remove(existing.ID(), f.auth); err != nil {
+				ctx.Error().Err(err).Msg("Failed to remove replaced item on server.")
+				return fuse.EREMOTEIO
+			}
+		}
+	} else {
+		if err := graph.Rename(id, newName, newParentID, f.auth); err != nil {
+			ctx.Error().Err(err).Msg("Failed to rename remote item.")
+			return fuse.EREMOTEIO
+		}
 	}
 
-	// now rename local copy
-	if err = f.MovePath(oldParentID, newParentID, name, newName, f.auth); err != nil {
+	if existing != nil {
+		// The server already dropped it (Remove above, or the rename's
+		// conflictBehavior=replace). Take it out of the folder so the name is
+		// not listed twice, but keep it cached: when it differed from newName
+		// only by case, the kernel still has an entry for it under its own
+		// spelling and would get ENOENT for a file that, case-insensitively,
+		// exists. A later delta deletion removes it for good.
+		existingID := existing.ID()
+		f.detachID(existingID)
+		f.uploads.CancelUpload(existingID)
+	}
+
+	if err := f.MovePath(oldParentID, newParentID, name, newName, f.auth); err != nil {
 		ctx.Error().Err(err).Msg("Failed to rename local item.")
 		return fuse.EIO
 	}
-
-	// whew! item renamed
 	return fuse.OK
 }

@@ -376,9 +376,24 @@ func (f *Filesystem) InsertChild(parentID string, child *Inode) uint64 {
 	return f.InsertID(id, child)
 }
 
-// DeleteID deletes an item from the cache, and removes it from its parent. Must
-// be called before InsertID if being used to rename/move an item.
+// DeleteID deletes an item from the cache, removes it from its parent and
+// cancels its pending upload.
 func (f *Filesystem) DeleteID(id string) {
+	f.uncacheID(id)
+	f.uploads.CancelUpload(id)
+}
+
+// uncacheID removes an item from the cache and from its parent, leaving any
+// pending upload alone. Must be called before InsertID if being used to
+// rename/move an item.
+func (f *Filesystem) uncacheID(id string) {
+	f.detachID(id)
+	f.metadata.Delete(id)
+}
+
+// detachID removes an item from its parent's children but keeps it in the
+// cache, so a kernel that still holds a reference to it can resolve it.
+func (f *Filesystem) detachID(id string) {
 	if inode := f.GetID(id); inode != nil {
 		parent := f.GetID(inode.ParentID())
 		parent.Lock()
@@ -393,8 +408,6 @@ func (f *Filesystem) DeleteID(id string) {
 		}
 		parent.Unlock()
 	}
-	f.metadata.Delete(id)
-	f.uploads.CancelUpload(id)
 }
 
 // GetChild fetches a named child of an item. Wraps GetChildrenID.
@@ -627,7 +640,9 @@ func (f *Filesystem) MovePath(oldParent, newParent, oldName, newName string, aut
 	}
 
 	id := inode.ID()
-	f.DeleteID(id)
+	// a move must not cancel the item's upload: for a file that hasn't been
+	// uploaded yet, that upload is what creates it under the new name
+	f.uncacheID(id)
 
 	// this is the actual move op
 	inode.SetName(newName)
